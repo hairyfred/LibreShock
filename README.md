@@ -1,3 +1,5 @@
+
+
 # LibreShock
 
 > **WARNING: AI Slop Coded**
@@ -155,7 +157,7 @@ build, and install on a connected phone with USB debugging on. Min SDK 26
 (Android 8.0).
 
 Permissions: `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT` (API 31+); falls
-back to `ACCESS_FINE_LOCATION` on older Android. `POST_NOTIFICATIONS`
+back to `ACCESS_FINE_LOCATION` on Android 11 and below. `POST_NOTIFICATIONS`
 (Android 13+) for the alarm-firing notification. `INTERNET` is declared
 but only used by the opt-in update checker — no data is sent to GitHub,
 just a GET on the public Releases API. `CAMERA` is requested by zxing
