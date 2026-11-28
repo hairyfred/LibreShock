@@ -57,10 +57,21 @@ jobs:
           mv android/app/build/outputs/apk/release/app-release.apk \
              android/app/build/outputs/apk/release/libreshock-${{ github.ref_name }}.apk
 
+      # Pull this tag's section ("## vX.Y.Z ...") out of CHANGELOG.md. Empty
+      # if there's no entry; GitHub's generated notes are appended either way.
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          awk -v tag="${GITHUB_REF_NAME}" '
+            /^## / { if (found) exit; if ($2 == tag) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          cat release-notes.md
+
       - name: Upload APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: android/app/build/outputs/apk/release/libreshock-${{ github.ref_name }}.apk
+          body_path: release-notes.md
           generate_release_notes: true
           draft: false
           prerelease: false

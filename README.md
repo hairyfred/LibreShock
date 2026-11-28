@@ -151,6 +151,7 @@ Pre-built signed APKs are attached to each release on the
 **[Releases page](https://github.com/hairyfred/Libreshock/releases)** — grab
 the `libreshock-vX.Y.Z.apk` from the latest release, transfer to your phone,
 and install (you'll need to allow installs from unknown sources).
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 To build it yourself: project lives under `android/`. Open in Android Studio,
 build, and install on a connected phone with USB debugging on. Min SDK 26

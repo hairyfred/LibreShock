@@ -23,6 +23,11 @@ docs. `docs/CLI.md` is the authoritative per-command reference for the Python
 CLI; add/remove rows in the commands table and example blocks as the surface
 changes. Don't let docs and code drift.
 
+User-facing changes also get an entry in `CHANGELOG.md` under the next
+version's `## vX.Y.Z (date)` heading, written for app users, not
+developers. The release workflow copies that section to the top of the
+GitHub Release when the tag is pushed.
+
 ---
 
 ## Target Device
