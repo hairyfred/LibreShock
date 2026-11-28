@@ -25,6 +25,8 @@ Two interfaces:
   *(Android only)* long-press to enter a multi-select mode — bulk
   enable / disable / delete in a single watch write, plus a duplicate
   action when exactly one alarm is selected (opens the editor prefilled).
+  The app asks before discarding unsaved edits. Alarm reads are retried
+  and checked so a flaky read can't wipe your alarms.
 - Set a wake-up guarantor on any alarm — Jumping Jacks (counted on the
   watch), [QR code scan](docs/images/libreshock-qr.png), or Puzzle unlock
   (memory grid or arithmetic equation, randomly picked; toggleable in

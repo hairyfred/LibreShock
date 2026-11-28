@@ -81,6 +81,15 @@ python libreshock.py alarm --enable 2
 python libreshock.py alarm --validate
 ```
 
+Reading alarms: the watch sometimes ignores a request for its alarm list,
+so `--list`, `--add`, `--enable/--disable` and `--validate` retry the
+read up to 3 times and check that the reply is complete and well-formed.
+If the watch still doesn't answer, the command stops with
+`Error: The watch didn't return its alarm list...` and changes nothing.
+In particular, `--add` will never overwrite your alarms from a failed or
+partial read. Press a button on the watch to wake it and run the command
+again.
+
 Alarm flags:
 
 - `-t, --time HH:MM` — alarm time, 24-hour

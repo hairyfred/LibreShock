@@ -112,6 +112,38 @@ internal fun crc16Ccitt(data: ByteArray): Int {
     return crc
 }
 
+/** Return the complete AH frame at the start of [buf] if it's all there and
+ *  well-formed, else null. Mirrors libreshock.py's alarm_reply_frame.
+ *
+ *  Frame layout: `AH <len:u16-LE> <crc:u16-LE> AP-TLV HA-TLV*`, total size
+ *  `len + 4`. "Well-formed" means the AP block and the HA alarm blocks fill
+ *  the frame exactly. Used to tell a complete alarm-query reply from a
+ *  truncated one. A truncated reply must never be treated as the alarm
+ *  list, because saving would then rewrite the table without the alarms we
+ *  missed.
+ *
+ *  The CRC is deliberately NOT checked. When a one-shot alarm fires, the
+ *  watch clears its TM armed bit in place without updating the stored CRC,
+ *  so any watch with a fired one-shot returns a stale CRC (confirmed on
+ *  hardware Nov 2026). */
+fun alarmReplyFrame(buf: ByteArray): ByteArray? {
+    if (buf.size < 6 || buf[0] != 'A'.code.toByte() || buf[1] != 'H'.code.toByte()) return null
+    val total = u16LeAt(buf, 2) + 4
+    if (buf.size < total) return null
+    val frame = buf.copyOfRange(0, total)
+    var pos = 6
+    var first = true
+    while (pos < total) {
+        if (pos + 4 > total) return null
+        val expected = if (first) "AP" else "HA"
+        if (frame[pos].toInt().toChar() != expected[0] ||
+            frame[pos + 1].toInt().toChar() != expected[1]) return null
+        pos += 4 + u16LeAt(frame, pos + 2)
+        first = false
+    }
+    return if (pos == total && !first) frame else null
+}
+
 private fun intToBcd(value: Int): Int = ((value / 10) shl 4) or (value % 10)
 
 private fun bcdToInt(value: Int): Int = ((value shr 4) * 10) + (value and 0x0F)

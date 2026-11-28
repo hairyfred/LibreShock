@@ -81,6 +81,10 @@ private val DAY_BITS = listOf(
 fun AlarmsScreen(
     alarms: List<AlarmConfig>?,
     padding: PaddingValues,
+    /** True while an alarm read from the watch is in progress. */
+    loading: Boolean,
+    /** True if the most recent alarm read failed (watch never replied). */
+    loadFailed: Boolean,
     onRefresh: () -> Unit,
     onEdit: (alarm: AlarmConfig?, index: Int?) -> Unit,
     onToggleEnabled: (index: Int, enabled: Boolean) -> Unit,
@@ -101,6 +105,11 @@ fun AlarmsScreen(
 
     val list = alarms ?: emptyList()
     val statusText = when {
+        loading -> "Reading alarms from the watch..."
+        loadFailed && alarms == null ->
+            "Couldn't read alarms from the watch. Press a button on the watch " +
+            "to wake it, then tap Refresh."
+        loadFailed -> "Couldn't refresh from the watch, showing the last list read. Tap Refresh to retry."
         alarms == null -> "Loading alarms..."
         alarms.isEmpty() -> "No alarms set"
         else -> null
@@ -191,7 +200,7 @@ fun AlarmsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(onClick = { onEdit(null, null) }) { Text("+ Add alarm") }
-                OutlinedButton(onClick = onRefresh, enabled = !validating) { Text("Refresh") }
+                OutlinedButton(onClick = onRefresh, enabled = !validating && !loading) { Text("Refresh") }
                 OutlinedButton(
                     enabled = !validating,
                     onClick = {
@@ -479,6 +488,9 @@ fun AlarmEditScreen(
     index: Int?,
     padding: PaddingValues,
     onDone: () -> Unit,
+    /** Called whenever the form starts or stops differing from what it
+     *  opened with, so the caller can warn before back discards edits. */
+    onDirtyChange: (Boolean) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
 
@@ -545,6 +557,13 @@ fun AlarmEditScreen(
         escalating = escalating,
         smartAlarm = smartAlarm,
     )
+
+    // Snapshot of the form as opened, run through build() so normalisation
+    // (fixed name, coerced counts, snoozeZap tied to snooze) can't make an
+    // untouched alarm look edited.
+    val baseline = remember { build() }
+    val dirty = build() != baseline
+    androidx.compose.runtime.SideEffect { onDirtyChange(dirty) }
 
     suspend fun saveAndExit() {
         saving = true

@@ -198,6 +198,41 @@ async def main():
 - `[0x02, 0x00]` (no profile) - **Stop a currently-firing alarm**
 - `[0x03, 0x01]` (no profile) - **Snooze a currently-firing alarm**
 
+### Reading alarms (query 0x06): reply framing + flakiness
+
+The reply to `[0x06, 0x00] + profile` arrives as CTRL (5001) notifications
+carrying one AH frame: `AH <len:u16-LE> <crc:u16-LE> <content>`, where the
+total size is `len + 4`. An empty alarm table still returns a header + AP
+frame (18 bytes, `41480e00...`). Verified against every vendor query reply
+in `captures/` (Nov 2026).
+
+**The stored CRC goes stale.** The watch returns the CRC as it was
+written. When a one-shot alarm fires, the watch clears that alarm's TM
+byte 3 armed bit (`0x80`) in place but doesn't recompute the CRC.
+Confirmed on hardware (Nov 25 2026): a reply with two fired one-shots had
+stored CRC `0x184c`. Setting both armed bits back reproduces exactly
+`0x184c`. Never reject a reply on CRC.
+
+The vendor app enables the CTRL CCCD right before each query and disables
+it right after (`0x5b ← 0100`, query, `0x5b ← 0000`). It does not keep
+it on. **The watch sometimes ignores the query entirely.**
+`captures/days_3.btsnoop` packet 685 shows the vendor app's own query
+getting no reply.
+
+Both implementations therefore (`_query_alarms_raw` in libreshock.py,
+`queryAlarmsRaw` in ShockDevice.kt):
+- subscribe to CTRL per query and unsubscribe after, like the vendor app
+  (Android no longer subscribes CTRL at connect)
+- read until the frame is complete by its length field, instead of
+  stopping at a gap between notifications
+- accept the reply only if the AP block + HA blocks fill the frame exactly
+  (`alarm_reply_frame` / `alarmReplyFrame`). Structure only, no CRC
+  check (see above)
+- retry up to 3 times, then report failure. Python raises `AlarmReadError`
+  and Android returns `null`. Never return `[]` on failure: add/edit/delete
+  re-read the table and rewrite all of it, so a failed or partial read
+  would delete the alarms that weren't read.
+
 ### Alarm-fire / Stop / Snooze notifications (on char 5003)
 - `[0x54, 0x00, alarm_id, 0x00]` - Watch reports alarm `alarm_id` is firing
 - `[0x55, 0x00, alarm_id, 0x00]` - Watch confirms snooze handled for `alarm_id`
@@ -621,6 +656,9 @@ app/src/test/java/.../ble/AlarmProtocolTest.kt   # Byte-exact tests vs captures
 - Auto-reconnect to last-used device on launch (toggleable; respects manual-disconnect)
 - Settings screen: auto-scan toggle, auto-reconnect toggle, "Forget device" button
 - Alarm CRUD: list device alarms, add/edit/delete with time, repeat days, per-stim toggles + intensity, zap count, snooze, stimulus interval
+- Alarm list read is retried and checked for completeness (see "Reading alarms" above). The Alarms screen shows "Reading alarms from the watch..." while a read is in progress and a clear failure message when the watch doesn't answer, instead of sitting on "Loading..." forever
+- Leaving the alarm editor (system back or top-bar arrow) with unsaved changes asks "Discard changes?" first. Unchanged forms close straight away
+- Every GATT read/write/descriptor op has a 5 s timeout, and pending ops are failed on disconnect, so one lost BLE callback can't hold the GATT mutex and freeze every later BLE call
 - Time entry uses Material 3 TimePicker (clock dial) in a dialog opened by tapping the time card
 - Fire/stop/snooze: when the watch fires an alarm (0x54 notification on char 5003), an in-app dialog pops up with Stop and Snooze buttons. Dialog auto-dismisses if the user stops/snoozes on the watch directly (0x55/0x56 confirmation). In addition to the in-app dialog, a system notification with Stop / Snooze actions is posted via [AlarmNotifier](app/src/main/java/uk/hairyfred/libreshock/ui/AlarmNotifier.kt) — works while the app process is alive (foreground or backgrounded), even if the dialog isn't on-screen. The notification is dismissed automatically when the watch confirms stop/snooze. Lightweight (no foreground service) — won't fire if the user swipes the app away because the BLE connection dies with the process.
 - System back / swipe-back navigates back through screens (alarm-edit → alarms → main)

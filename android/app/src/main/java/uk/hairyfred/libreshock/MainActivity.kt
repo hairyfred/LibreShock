@@ -140,6 +140,13 @@ fun AppRoot() {
     // after alarm-edit; both the next-alarm label and the AlarmsScreen list
     // read from this state so we never issue parallel listAlarms() queries.
     var alarms by remember { mutableStateOf<List<AlarmConfig>?>(null) }
+    // Number of alarm reads in flight (reads queue on the GATT mutex, so
+    // more than one can be pending) and whether the latest one failed.
+    var alarmLoadsInFlight by remember { mutableStateOf(0) }
+    var alarmsLoadFailed by remember { mutableStateOf(false) }
+    // Alarm-edit form differs from what it opened with → confirm on back.
+    var alarmEditDirty by remember { mutableStateOf(false) }
+    var showDiscardEditDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("libreshock", Context.MODE_PRIVATE) }
     // ShockDevice is owned by [LibreShockApp] so it can be shared with the
@@ -162,7 +169,17 @@ fun AppRoot() {
         }
         // listAlarms returns null when the read fails — in that case keep
         // whatever cache we had rather than wiping the UI to "no alarms".
-        val fresh = try { device.listAlarms() } catch (_: Exception) { null }
+        alarmLoadsInFlight++
+        val fresh = try {
+            device.listAlarms()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } finally {
+            alarmLoadsInFlight--
+        }
+        alarmsLoadFailed = fresh == null
         if (fresh != null) {
             alarms = fresh
             nextAlarmLabel = nextEnabledAlarm(fresh)?.let { (_, fireAt) -> formatNextAlarm(fireAt) }
@@ -462,15 +479,41 @@ fun AppRoot() {
         else -> "LibreShock"
     }
 
-    // System back / swipe-back: alarm_edit → alarms; puzzle_solve traps back
-    // (user shouldn't be able to escape without solving / snoozing).
-    BackHandler(enabled = screen != "main" && screen != "puzzle_solve") {
+    // Shared by system back / swipe-back and the top-bar arrow. Leaving the
+    // alarm editor with unsaved changes asks first instead of discarding.
+    fun navigateBack() {
+        if (screen == "alarm_edit" && alarmEditDirty) {
+            showDiscardEditDialog = true
+            return
+        }
         screen = when (screen) {
             "alarm_edit" -> "alarms"
             "sleep_night" -> "sleep_history"
             "api_settings" -> "settings"
             else -> "main"
         }
+    }
+
+    // puzzle_solve traps back (user shouldn't be able to escape without
+    // solving / snoozing).
+    BackHandler(enabled = screen != "main" && screen != "puzzle_solve") { navigateBack() }
+
+    if (showDiscardEditDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardEditDialog = false },
+            title = { Text("Discard changes?") },
+            text = { Text("You've changed this alarm but haven't saved it. Unsaved changes will be lost.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDiscardEditDialog = false
+                    alarmEditDirty = false
+                    if (screen == "alarm_edit") screen = "alarms"
+                }) { Text("Discard") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardEditDialog = false }) { Text("Keep editing") }
+            },
+        )
     }
 
     Scaffold(
@@ -481,14 +524,7 @@ fun AppRoot() {
                 title = { Text(title) },
                 navigationIcon = {
                     if (screen != "main") {
-                        IconButton(onClick = {
-                            screen = when (screen) {
-                                "alarm_edit" -> "alarms"
-                                "sleep_night" -> "sleep_history"
-                                "api_settings" -> "settings"
-                                else -> "main"
-                            }
-                        }) {
+                        IconButton(onClick = { navigateBack() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                         }
                     }
@@ -521,10 +557,13 @@ fun AppRoot() {
             "alarms" -> AlarmsScreen(
                 alarms = alarms,
                 padding = padding,
+                loading = alarmLoadsInFlight > 0,
+                loadFailed = alarmsLoadFailed,
                 onRefresh = { rootScope.launch { refreshAlarms() } },
                 onEdit = { alarm, index ->
                     editingAlarm = alarm
                     editingIndex = index
+                    alarmEditDirty = false
                     screen = "alarm_edit"
                 },
                 onToggleEnabled = { index, newEnabled ->
@@ -588,9 +627,11 @@ fun AppRoot() {
                 index = editingIndex,
                 padding = padding,
                 onDone = {
+                    alarmEditDirty = false
                     screen = "alarms"
                     rootScope.launch { refreshAlarms() }
                 },
+                onDirtyChange = { alarmEditDirty = it },
             )
             "device_info" -> DeviceInfoScreen(
                 device = device,

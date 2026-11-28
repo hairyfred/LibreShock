@@ -798,6 +798,16 @@ CHAR_TIME = "00001005-0000-1000-8000-00805f9b34fb"
 # Default profile name for alarms
 DEFAULT_PROFILE = b"Single 1"
 
+# Alarm-query retry tuning. The watch sometimes ignores a query, so we
+# re-send it rather than give up on the first silence.
+ALARM_QUERY_ATTEMPTS = 3
+ALARM_QUERY_FIRST_CHUNK_S = 3.0   # wait for the reply to start
+ALARM_QUERY_CHUNK_GAP_S = 1.0     # max gap between notification chunks
+
+
+class AlarmReadError(RuntimeError):
+    """The watch didn't return a complete alarm list."""
+
 # Trigger flag - OR with enabled (0x01) to execute action
 TRIGGER_FLAG = 0x80
 ENABLED_FLAG = 0x01
@@ -856,6 +866,42 @@ def _crc16_ccitt(data: bytes) -> int:
                 crc <<= 1
             crc &= 0xFFFF
     return crc
+
+
+def alarm_reply_frame(buf: bytes) -> Optional[bytes]:
+    """Return the complete AH frame at the start of ``buf`` if it's all
+    there and well-formed, else None.
+
+    Frame layout: ``AH <len:u16-LE> <crc:u16-LE> AP-TLV HA-TLV*`` where the
+    total size is ``len + 4``. "Well-formed" means the AP block and the
+    HA alarm blocks fill the frame exactly. A truncated or mangled reply
+    fails that check.
+
+    The CRC is deliberately NOT checked. The watch stores the CRC as
+    written, but when a one-shot alarm fires it clears that alarm's TM
+    armed bit in place without updating the CRC. Any watch with a fired
+    one-shot alarm therefore returns a stale CRC (confirmed on hardware
+    Nov 2026: re-setting the armed bits reproduces the stored CRC exactly).
+    """
+    if len(buf) < 6 or buf[0:2] != b'AH':
+        return None
+    total = struct.unpack_from('<H', buf, 2)[0] + 4
+    if len(buf) < total:
+        return None
+    frame = bytes(buf[:total])
+    pos = 6
+    first = True
+    while pos < total:
+        if pos + 4 > total:
+            return None
+        tag = frame[pos:pos + 2]
+        if tag != (b'AP' if first else b'HA'):
+            return None
+        pos += 4 + struct.unpack_from('<H', frame, pos + 2)[0]
+        first = False
+    if pos != total or first:
+        return None
+    return frame
 
 
 # TLV tag builder helper
@@ -1531,60 +1577,81 @@ class ShockDevice:
         config = AlarmConfig(hour=hour, minute=minute, **kwargs)
         return await self.set_alarms([config])
 
+    async def _query_alarms_raw(self, profile: bytes = DEFAULT_PROFILE) -> bytes:
+        """Send the 0x06 alarm query and return the watch's complete,
+        well-formed AH reply (see alarm_reply_frame).
+
+        The watch firmware occasionally ignores the query outright (seen in
+        vendor-app captures too) or the reply arrives truncated, so this
+        retries up to ALARM_QUERY_ATTEMPTS times. Each attempt subscribes
+        to CTRL just before the query and unsubscribes after, which is
+        exactly what the vendor app does.
+
+        Raises AlarmReadError if no attempt yields a valid reply. Callers
+        must not treat that as "no alarms": several of them rewrite the
+        whole alarm table afterwards, which would wipe the alarms we
+        failed to read.
+        """
+        cmd = bytes([0x06, 0x00]) + profile
+        for attempt in range(1, ALARM_QUERY_ATTEMPTS + 1):
+            buf = bytearray()
+            got_data = asyncio.Event()
+
+            def on_notify(sender, data):
+                buf.extend(data)
+                got_data.set()
+
+            await self.client.start_notify(CHAR_CTRL, on_notify)
+            try:
+                await asyncio.sleep(0.1)
+                await self.client.write_gatt_char(CHAR_CTRL, cmd, response=True)
+                # Wait for the reply to start, then until it's complete or
+                # the notifications stop arriving.
+                timeout = ALARM_QUERY_FIRST_CHUNK_S
+                while alarm_reply_frame(bytes(buf)) is None:
+                    got_data.clear()
+                    try:
+                        await asyncio.wait_for(got_data.wait(), timeout)
+                    except asyncio.TimeoutError:
+                        break
+                    timeout = ALARM_QUERY_CHUNK_GAP_S
+            finally:
+                await self.client.stop_notify(CHAR_CTRL)
+
+            frame = alarm_reply_frame(bytes(buf))
+            if frame is not None:
+                return frame
+            what = "no reply" if not buf else f"incomplete/corrupt reply ({len(buf)} bytes)"
+            print(f"Alarm query attempt {attempt}/{ALARM_QUERY_ATTEMPTS}: {what}")
+            await asyncio.sleep(0.5)
+        raise AlarmReadError(
+            "The watch didn't return its alarm list. Try again in a few seconds "
+            "(press a button on the watch to make sure it's awake)."
+        )
+
     async def list_alarms(self, profile: bytes = DEFAULT_PROFILE) -> List[AlarmConfig]:
         """
         List current alarms on the device.
 
         Returns:
-            List of AlarmConfig objects with all alarm settings
+            List of AlarmConfig objects with all alarm settings. An empty
+            list means the watch confirmed it has no alarms.
+
+        Raises:
+            AlarmReadError if the watch didn't answer (see _query_alarms_raw).
         """
-        received = []
-
-        def on_notify(sender, data):
-            received.append(data)
-
-        await self.client.start_notify(CHAR_DATA, on_notify)
-        await self.client.start_notify(CHAR_CTRL, on_notify)
-        await asyncio.sleep(0.3)
-
-        try:
-            # Query alarms (mode 0x06)
-            cmd = bytes([0x06, 0x00]) + profile
-            await self.client.write_gatt_char(CHAR_CTRL, cmd, response=True)
-            await asyncio.sleep(2.0)  # Wait for all notifications
-        finally:
-            await self.client.stop_notify(CHAR_DATA)
-            await self.client.stop_notify(CHAR_CTRL)
-
-        if not received:
-            return []
-        diagnostics = parse_alarm_diagnostics(b''.join(received))
-        return [d.config for d in diagnostics]
+        raw = await self._query_alarms_raw(profile)
+        return [d.config for d in parse_alarm_diagnostics(raw)]
 
     async def validate_alarms(self) -> List['AlarmDiagnostic']:
         """Re-read alarms from the watch and return raw diagnostic info per
         alarm — including the TM byte 3 flag byte and AO byte. Lets callers
         check for internal-consistency bugs like the watch having a
         TM-armed alarm with AO=0 (i.e. the encoder said "disabled" via AO
-        but left the TM armed bit set, so the watch fires anyway)."""
-        received = []
+        but left the TM armed bit set, so the watch fires anyway).
 
-        def on_notify(sender, data):
-            received.append(data)
-
-        await self.client.start_notify(CHAR_DATA, on_notify)
-        await self.client.start_notify(CHAR_CTRL, on_notify)
-        await asyncio.sleep(0.3)
-        try:
-            cmd = bytes([0x06, 0x00]) + DEFAULT_PROFILE
-            await self.client.write_gatt_char(CHAR_CTRL, cmd, response=True)
-            await asyncio.sleep(2.0)
-        finally:
-            await self.client.stop_notify(CHAR_DATA)
-            await self.client.stop_notify(CHAR_CTRL)
-        if not received:
-            return []
-        return parse_alarm_diagnostics(b''.join(received))
+        Raises AlarmReadError if the watch didn't answer."""
+        return parse_alarm_diagnostics(await self._query_alarms_raw())
 
 
 def _parse_weekdays(days_str: str) -> int:
@@ -2268,6 +2335,8 @@ async def main():
             print("\nDevice Configuration:")
             for name, val in config.items():
                 print(f"  {name}: {val}")
+    except AlarmReadError as e:
+        print(f"Error: {e}")
     finally:
         await device.disconnect()
 

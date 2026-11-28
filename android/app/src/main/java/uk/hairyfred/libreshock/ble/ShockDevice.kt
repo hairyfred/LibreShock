@@ -18,6 +18,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -29,6 +30,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
@@ -130,6 +133,19 @@ class ShockDevice(private val context: Context) {
 
         private const val TRIGGER_ENABLED: Byte = 0x81.toByte()
         private const val MTU_PAYLOAD = 20  // bytes per write chunk
+
+        // Upper bound on a single GATT read/write/descriptor op. If the stack
+        // drops a callback, we must not wait forever: the op runs under
+        // gattMutex, so one lost callback would freeze every later BLE call
+        // (alarm list included) until the app was killed.
+        private const val GATT_OP_TIMEOUT_MS = 5_000L
+
+        // Alarm query retry tuning (mirrors libreshock.py). The watch
+        // sometimes ignores a 0x06 query (seen in vendor-app captures too),
+        // so we re-send it rather than give up on the first silence.
+        private const val ALARM_QUERY_ATTEMPTS = 3
+        private const val ALARM_QUERY_FIRST_CHUNK_MS = 3_000L
+        private const val ALARM_QUERY_CHUNK_GAP_MS = 1_000L
     }
 
     private val bluetoothManager: BluetoothManager =
@@ -140,9 +156,9 @@ class ShockDevice(private val context: Context) {
 
     // Continuations for awaiting GATT callback completions
     private var connectCont: Continuation<Boolean>? = null
-    private var writeCont: Continuation<Boolean>? = null
-    private var descCont: Continuation<Boolean>? = null
-    private var readCont: Continuation<ByteArray?>? = null
+    private var writeCont: CancellableContinuation<Boolean>? = null
+    private var descCont: CancellableContinuation<Boolean>? = null
+    private var readCont: CancellableContinuation<ByteArray?>? = null
 
     /** Set to true before .disconnect() so the resulting STATE_DISCONNECTED is reported as intentional. */
     private var intentionalDisconnect = false
@@ -212,7 +228,7 @@ class ShockDevice(private val context: Context) {
             g.disconnect()
             return false
         }
-        val notifyOk = setupNotifications()
+        val notifyOk = gattMutex.withLock { setupNotifications() }
         if (notifyOk) _connectionState.value = ConnectionState.Connected
         return notifyOk
     }
@@ -476,7 +492,7 @@ class ShockDevice(private val context: Context) {
     }
 
     private suspend fun readAscii(uuid: UUID): String? =
-        readChar(uuid)?.toString(Charsets.UTF_8)?.trim(' ', ' ', '\t', '\n', '\r')
+        readChar(uuid)?.toString(Charsets.UTF_8)?.trim('\u0000', ' ', '\t', '\n', '\r')
 
     @SuppressLint("MissingPermission")
     private suspend fun readChar(uuid: UUID): ByteArray? = gattMutex.withLock {
@@ -488,15 +504,18 @@ class ShockDevice(private val context: Context) {
         if (char == null) {
             Log.w(TAG, "readChar($uuid): characteristic not found"); return@withLock null
         }
-        val result = suspendCoroutine<ByteArray?> { cont ->
-            readCont = cont
-            val started = g.readCharacteristic(char)
-            DebugLog.d(TAG, "readChar($uuid): readCharacteristic returned $started")
-            if (!started) {
-                readCont = null
-                cont.resume(null)
+        val result = withTimeoutOrNull(GATT_OP_TIMEOUT_MS) {
+            suspendCancellableCoroutine<ByteArray?> { cont ->
+                readCont = cont
+                val started = g.readCharacteristic(char)
+                DebugLog.d(TAG, "readChar($uuid): readCharacteristic returned $started")
+                if (!started) {
+                    readCont = null
+                    cont.resume(null)
+                }
             }
         }
+        if (result == null) readCont = null
         DebugLog.d(TAG, "readChar($uuid): got ${result?.size ?: -1} bytes")
         result
     }
@@ -572,32 +591,16 @@ class ShockDevice(private val context: Context) {
 
     /** Read the alarms currently stored on the device.
      *
-     * Returns null on read failure (no response received), an empty list when
-     * the device confirms it has no alarms, or the alarm list otherwise. The
-     * null/empty distinction lets callers preserve a cached list across
-     * transient read failures rather than silently wiping it.
+     * Returns null on read failure (no complete reply after retries), an
+     * empty list when the device confirms it has no alarms, or the alarm
+     * list otherwise. The null/empty distinction lets callers preserve a
+     * cached list across transient read failures rather than silently
+     * wiping it, and stops save paths from rewriting the table from a
+     * partial read.
      */
     suspend fun listAlarms(
         profile: ByteArray = "Single 1".toByteArray(Charsets.UTF_8),
-    ): List<AlarmConfig>? = gattMutex.withLock {
-        drain(ctrlNotifs)
-        drain(dataNotifs)
-        if (!writeChar(CHAR_CTRL, CtrlCommand.queryAlarms(profile))) return@withLock null
-
-        // The device echoes the alarm packet back via CTRL notifications.
-        // First chunk can take a moment if the device is busy; once data starts
-        // flowing, gaps between chunks are short.
-        val buffer = ArrayList<Byte>(512)
-        var firstChunk = true
-        while (true) {
-            val timeout = if (firstChunk) 3000L else 500L
-            val chunk = withTimeoutOrNull(timeout) { ctrlNotifs.receive() } ?: break
-            for (b in chunk) buffer.add(b)
-            firstChunk = false
-        }
-        if (buffer.isEmpty()) return@withLock null  // no response at all
-        parseAlarms(buffer.toByteArray())  // may legitimately return empty list
-    }
+    ): List<AlarmConfig>? = queryAlarmsRaw(profile)?.let { parseAlarms(it) }
 
     /** Like [listAlarms] but returns the raw armed-state diagnostic per
      *  alarm, so the Validate UI can flag internal-consistency bugs
@@ -605,20 +608,51 @@ class ShockDevice(private val context: Context) {
      *  will fire it despite the parser/UI saying it's disabled). */
     suspend fun validateAlarms(
         profile: ByteArray = "Single 1".toByteArray(Charsets.UTF_8),
-    ): List<AlarmDiagnostic>? = gattMutex.withLock {
-        drain(ctrlNotifs)
-        drain(dataNotifs)
-        if (!writeChar(CHAR_CTRL, CtrlCommand.queryAlarms(profile))) return@withLock null
-        val buffer = ArrayList<Byte>(512)
-        var firstChunk = true
-        while (true) {
-            val timeout = if (firstChunk) 3000L else 500L
-            val chunk = withTimeoutOrNull(timeout) { ctrlNotifs.receive() } ?: break
-            for (b in chunk) buffer.add(b)
-            firstChunk = false
+    ): List<AlarmDiagnostic>? = queryAlarmsRaw(profile)?.let { parseAlarmDiagnostics(it) }
+
+    /** Send the 0x06 alarm query and return the complete, CRC-checked AH
+     *  reply, or null if the watch never produced one.
+     *
+     *  Mirrors libreshock.py's _query_alarms_raw and the vendor app: CTRL
+     *  notifications are subscribed just before each query and unsubscribed
+     *  after (rather than left on for the whole connection), and the query
+     *  is retried because the watch sometimes ignores it outright. The reply
+     *  is read until the frame's own length field says it's complete instead
+     *  of guessing from a gap between notifications. */
+    private suspend fun queryAlarmsRaw(profile: ByteArray): ByteArray? = gattMutex.withLock {
+        val query = CtrlCommand.queryAlarms(profile)
+        for (attempt in 1..ALARM_QUERY_ATTEMPTS) {
+            if (gatt == null) return@withLock null
+            drain(ctrlNotifs)
+            if (!setNotify(CHAR_CTRL, true)) {
+                Log.w(TAG, "Alarm query attempt $attempt: CTRL subscribe failed")
+            } else {
+                try {
+                    if (writeChar(CHAR_CTRL, query)) {
+                        val buffer = java.io.ByteArrayOutputStream(512)
+                        var timeout = ALARM_QUERY_FIRST_CHUNK_MS
+                        while (alarmReplyFrame(buffer.toByteArray()) == null) {
+                            val chunk = withTimeoutOrNull(timeout) { ctrlNotifs.receive() } ?: break
+                            buffer.write(chunk)
+                            timeout = ALARM_QUERY_CHUNK_GAP_MS
+                        }
+                        alarmReplyFrame(buffer.toByteArray())?.let {
+                            DebugLog.d(TAG, "Alarm query attempt $attempt: OK, ${it.size}-byte reply")
+                            return@withLock it
+                        }
+                        Log.w(TAG, "Alarm query attempt $attempt: " +
+                            if (buffer.size() == 0) "no reply" else "incomplete/corrupt reply (${buffer.size()} bytes): " +
+                                buffer.toByteArray().joinToString("") { "%02x".format(it) })
+                    } else {
+                        Log.w(TAG, "Alarm query attempt $attempt: query write failed")
+                    }
+                } finally {
+                    setNotify(CHAR_CTRL, false)
+                }
+            }
+            delay(500)
         }
-        if (buffer.isEmpty()) return@withLock null
-        parseAlarmDiagnostics(buffer.toByteArray())
+        null
     }
 
     suspend fun stopAlarm(): Boolean = gattMutex.withLock {
@@ -631,38 +665,54 @@ class ShockDevice(private val context: Context) {
 
     // ---- Internals ----
 
+    // CHAR_CTRL is deliberately not here: it's only used for alarm-query
+    // replies, and queryAlarmsRaw subscribes to it per-query like the vendor
+    // app does. Caller must hold gattMutex.
     private suspend fun setupNotifications(): Boolean {
+        for (uuid in listOf(CHAR_DATA, CHAR_NOTIFY, CHAR_BATTERY, CHAR_EVENTS)) {
+            if (!setNotify(uuid, true)) return false
+        }
+        return true
+    }
+
+    /** Enable/disable notifications for [uuid] (local flag + CCCD write).
+     *  Caller must hold gattMutex. */
+    @SuppressLint("MissingPermission")
+    private suspend fun setNotify(uuid: UUID, enable: Boolean): Boolean {
         val g = gatt ?: return false
-        for (uuid in listOf(CHAR_DATA, CHAR_CTRL, CHAR_NOTIFY, CHAR_BATTERY, CHAR_EVENTS)) {
-            val char = findCharacteristic(g, uuid)
-            if (char == null) {
-                Log.e(TAG, "Char $uuid not found for notification setup")
-                return false
-            }
-            @SuppressLint("MissingPermission")
-            val localOk = g.setCharacteristicNotification(char, true)
-            if (!localOk) {
-                Log.e(TAG, "setCharacteristicNotification failed for $uuid")
-                return false
-            }
-            val descriptor = char.getDescriptor(CCCD_UUID)
-            if (descriptor == null) {
-                Log.e(TAG, "CCCD missing for $uuid")
-                return false
-            }
-            if (!writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
-                Log.e(TAG, "Failed to enable notify on $uuid")
-                return false
-            }
+        val char = findCharacteristic(g, uuid)
+        if (char == null) {
+            Log.e(TAG, "Char $uuid not found for notification setup")
+            return false
+        }
+        if (!g.setCharacteristicNotification(char, enable)) {
+            Log.e(TAG, "setCharacteristicNotification($enable) failed for $uuid")
+            return false
+        }
+        val descriptor = char.getDescriptor(CCCD_UUID)
+        if (descriptor == null) {
+            Log.e(TAG, "CCCD missing for $uuid")
+            return false
+        }
+        val value = if (enable) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+        if (!writeDescriptor(descriptor, value)) {
+            Log.e(TAG, "CCCD write ($enable) failed for $uuid")
+            return false
         }
         return true
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun writeChar(uuid: UUID, data: ByteArray): Boolean = suspendCoroutine { cont ->
-        val g = gatt ?: run { cont.resume(false); return@suspendCoroutine }
+    private suspend fun writeChar(uuid: UUID, data: ByteArray): Boolean =
+        withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { writeCharUntimed(uuid, data) }
+            ?: run { Log.w(TAG, "writeChar($uuid) timed out"); writeCont = null; false }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun writeCharUntimed(uuid: UUID, data: ByteArray): Boolean = suspendCancellableCoroutine { cont ->
+        val g = gatt ?: run { cont.resume(false); return@suspendCancellableCoroutine }
         val char = findCharacteristic(g, uuid) ?: run {
-            Log.e(TAG, "Characteristic $uuid not found"); cont.resume(false); return@suspendCoroutine
+            Log.e(TAG, "Characteristic $uuid not found"); cont.resume(false); return@suspendCancellableCoroutine
         }
         writeCont = cont
         // Check the start-of-write return value: if Android's BLE stack
@@ -689,16 +739,25 @@ class ShockDevice(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     private suspend fun writeDescriptor(desc: BluetoothGattDescriptor, value: ByteArray): Boolean =
-        suspendCoroutine { cont ->
-            val g = gatt ?: run { cont.resume(false); return@suspendCoroutine }
-            descCont = cont
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeDescriptor(desc, value)
-            } else {
-                desc.value = value
-                g.writeDescriptor(desc)
+        withTimeoutOrNull(GATT_OP_TIMEOUT_MS) {
+            suspendCancellableCoroutine<Boolean> { cont ->
+                val g = gatt ?: run { cont.resume(false); return@suspendCancellableCoroutine }
+                descCont = cont
+                // Like writeChar: if the stack refuses to start the write, no
+                // callback will ever arrive, so fail now instead of hanging.
+                val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeDescriptor(desc, value) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    desc.value = value
+                    g.writeDescriptor(desc)
+                }
+                if (!started) {
+                    Log.w(TAG, "writeDescriptor(${desc.characteristic.uuid}) refused by BLE stack")
+                    descCont = null
+                    cont.resume(false)
+                }
             }
-        }
+        } ?: run { Log.w(TAG, "writeDescriptor timed out"); descCont = null; false }
 
     private fun findCharacteristic(g: BluetoothGatt, uuid: UUID): BluetoothGattCharacteristic? {
         for (service in g.services) service.getCharacteristic(uuid)?.let { return it }
@@ -715,6 +774,11 @@ class ShockDevice(private val context: Context) {
                     val wasIntentional = intentionalDisconnect
                     intentionalDisconnect = false
                     connectCont?.resume(false); connectCont = null
+                    // Fail any GATT op that was waiting on this connection so
+                    // it releases gattMutex now rather than at its timeout.
+                    writeCont?.resume(false); writeCont = null
+                    descCont?.resume(false); descCont = null
+                    readCont?.resume(null); readCont = null
                     g.close()
                     if (gatt === g) gatt = null
                     _connectionState.value =
