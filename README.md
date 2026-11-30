@@ -20,73 +20,70 @@ Two interfaces:
 
 ## Features
 
-- Trigger vibrate / beep / zap (intensity in 10% steps, like the vendor app)
-- Manage alarms: list, create, edit, enable/disable, delete, per-day repeats.
-  *(Android only)* long-press to enter a multi-select mode — bulk
-  enable / disable / delete in a single watch write.
-  The app asks before discarding unsaved edits. Alarm reads are retried
-  and checked so a flaky read can't wipe your alarms.
-- Keeps a local backup of your alarms and offers to restore them if
-  another app (like the vendor app) replaces them, or if the watch stops
-  answering after an interrupted save. CLI: `alarm --restore`.
-- Duplicate an alarm into a series with the same settings, e.g. copy a
-  06:45 alarm 3 times, 5 minutes apart, to get 06:50, 06:55 and 07:00.
-  Android: long-press the alarm → Duplicate. CLI:
-  `alarm --duplicate 1 --copies 3 --spacing 5`.
-- Set a wake-up guarantor on any alarm — Jumping Jacks (counted on the
-  watch), [QR code scan](docs/images/libreshock-qr.png), or Puzzle unlock
-  (memory grid or arithmetic equation, randomly picked; toggleable in
-  Settings)
-- Stack any combination of the watch's "Additional wake-up features"
-  on any alarm — Snooze Zap, Light Sleep, Escalating Alarm, Smart Alarm
-- Configure the watch's Timer and Stopwatch with one or more recurring
-  stim intervals (vibe / beep / zap, every N seconds)
-- List sleep sessions stored on the watch and decode per-night summaries
-  (bedtime, wake-up, Awake/Sleep/Deep totals). Total time matches the
-  vendor app exactly and Awake/Deep come within about 5 minutes; times
-  the watch wasn't worn are skipped. An optional setting (default off)
-  estimates Light/REM, labelled with `≈` since the vendor works that out
-  on its servers. Android adds a per-night
-  detail screen with a multi-coloured line-graph sleep chart and a
-  Save raw bytes button (system file picker) for offline analysis.
-- Stop or snooze a currently-firing alarm from the phone / desktop
-- Validate the alarms on the watch — re-reads them and checks the raw
-  armed-state bytes for internal-consistency bugs (e.g. an alarm that
-  looks disabled but would still fire), plus diffs each field against
-  what the app shows. Surfaces silent bugs immediately rather than at
-  the next alarm time. Available as the Alarms-screen Validate button
-  in Android and `python libreshock.py alarm --validate` in the CLI.
-- Configure hand-raise detection: enable, wrist hand/position, stimulus
-  (vibrate / beep / zap / countdown), zap intensity
-- Rebind the watch's 3 hardware buttons: short + long press for each can
-  trigger a stim (with repetition + intensity), toggle the built-in
-  stopwatch / timer apps, toggle sleep tracking, or be disabled
-- Enable / disable automatic sleep tracking
-- Read battery level
-- Read device info: name, manufacturer, model, serial, firmware / hardware
-  revisions, on-device clock, timezone
-- *(Android only)* Main-screen battery and next alarm refresh whenever you
-  reopen the app or return to the main screen, plus a battery re-read
-  every 30s while it's open (adjustable in Settings)
-- *(Android only)* Battery history graph, live connection state and
-  auto-reconnect, Bluetooth-off detection with one-tap re-enable, full
-  alarm CRUD UI with Material 3 TimePicker, in-app alarm-fire dialog
-  plus a system notification with Stop / Snooze actions (works while the
-  app is in the background — see *Limitations* below)
-- *(Android only)* Opt-in **update check** — the first time you open the
-  app it asks whether to check for updates automatically; change it any
-  time in Settings → "Check for updates automatically". When on, it pings
-  the GitHub Releases API once a day and shows a snackbar with a link to
-  the Releases page when a new version is out. Turning it on in Settings
-  deep-links to system app info so you can confirm LibreShock is allowed
-  to use the network.
-- Opt-in **Remote API** — an HTTP server that lets other devices on your
-  network (Home Assistant, scripts, smart-home gear, etc.) trigger
-  vibrate / beep / zap / alarm-stop on the watch. Token-authenticated,
-  off by default. Available as the Android app's `Settings → Remote API`
-  sub-screen (runs as a foreground service while on), and as the
-  standalone `libreshock_server.py` Python script. Full spec in
-  [docs/API.md](docs/API.md).
+✓ = available in the Android app / the Python CLI. Full CLI reference:
+[docs/CLI.md](docs/CLI.md).
+
+### Alarms
+
+| Feature | App | CLI |
+|---|:-:|:-:|
+| Create, edit, enable/disable, delete, per-day repeats | ✓ | ✓ |
+| Duplicate into a series (e.g. 06:45 → 06:50, 06:55, 07:00) | ✓ | ✓ |
+| Stop or snooze a ringing alarm | ✓ | ✓ |
+| Backup + restore if another app replaces your alarms | ✓ | ✓ |
+| Validate: spot alarms that look off but would still fire | ✓ | ✓ |
+| Multi-select for bulk enable / disable / delete | ✓ | – |
+| Ringing-alarm pop-up + notification with Stop / Snooze | ✓ | – |
+
+### Stimuli
+
+| Feature | App | CLI |
+|---|:-:|:-:|
+| Vibrate / beep / zap, intensity in 10% steps | ✓ | ✓ |
+| Timer & Stopwatch with repeating vibe / beep / zap intervals | ✓ | ✓ |
+| Hand-raise detection (vibe / beep / zap / countdown) | ✓ | ✓ |
+| Rebind the watch's 3 buttons (short + long press) | ✓ | ✓ |
+
+### Wake-up features
+
+| Feature | App | CLI |
+|---|:-:|:-:|
+| Wake-up task: Jumping Jacks, [QR code](docs/images/libreshock-qr.png) or Puzzle | ✓ | ✓ ¹ |
+| Snooze Zap, Light Sleep, Escalating Alarm, Smart Alarm | ✓ | ✓ |
+
+¹ The CLI sets the task on the watch; the QR scan and puzzle are solved in the app.
+
+### Sleep
+
+| Feature | App | CLI |
+|---|:-:|:-:|
+| Turn automatic sleep tracking on / off | ✓ | ✓ |
+| Nightly bedtime, wake-up and Awake / Sleep / Deep times ² | ✓ | ✓ |
+| Optional Light / REM estimate (marked `≈`) | ✓ | ✓ |
+| Per-night sleep chart | ✓ | – |
+
+² Night lengths match the vendor app exactly; Awake / Deep within about 5
+minutes. Times the watch wasn't worn (e.g. charging) are skipped.
+
+### Watch info
+
+| Feature | App | CLI |
+|---|:-:|:-:|
+| Battery level | ✓ | ✓ |
+| Device info: model, serial, firmware, clock, timezone | ✓ | ✓ |
+| Debug report for bug reports (includes the watch's event log) | ✓ | ✓ |
+| Battery history graph | ✓ | – |
+| Live battery + next alarm on the main screen | ✓ | – |
+
+### App and integrations
+
+| Feature | App | CLI |
+|---|:-:|:-:|
+| Remote API: trigger the watch from Home Assistant, scripts, etc. ([docs/API.md](docs/API.md)) | ✓ | ✓ ³ |
+| Auto-reconnect, Bluetooth-off warning | ✓ | – |
+| Optional daily update check (asks on first open) | ✓ | – |
+
+³ Via the standalone `libreshock_server.py`. Both are token-protected and off by default.
 
 ## Status
 
