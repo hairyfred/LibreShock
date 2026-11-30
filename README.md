@@ -89,8 +89,9 @@ minutes. Times the watch wasn't worn (e.g. charging) are skipped.
 
 Tested against:
 
-- **BLE Name Pattern**: `Pavlok-*` (e.g. `Pavlok-3-XXXX`) and the shorter
-  `Pav<model>-*` scheme (e.g. `Pav4-XXXX`) — both are matched
+- **BLE name**: `Pavlok-3-XXXX`. The scanner also recognises the shorter
+  `Pav<model>-XXXX` names (e.g. `Pav4-XXXX`), but the Pavlok 4 isn't
+  supported yet (see below)
 - **Manufacturer**: Behavioral Technology Group, Inc.
 - **Model**: Pavlok-S (Pavlok 3)
 - **Hardware**: 6.0.0
@@ -120,7 +121,7 @@ follow [docs/btsnoop-capture.md](docs/btsnoop-capture.md) would be the
 biggest unblock. Track / contribute on the
 [Pavlok 4 support issue](https://github.com/hairyfred/LibreShock/issues).
 
-If your watch doesn't work with LibreShock, please export a debug log and attach it to a [GitHub issue](https://github.com/hairyfred/Libreshock/issues):
+If your watch doesn't work with LibreShock, please export a debug log and attach it to a [GitHub issue](https://github.com/hairyfred/LibreShock/issues):
 
 - **Android app**: Settings → **Export debug log**. Leave "Censor sensitive info" ticked unless you're comfortable sharing your MAC / serial publicly, then use the share sheet to send the `.txt` file to yourself and attach it to the issue.
 - **Python CLI**: `python libreshock.py debug --censor > debug.txt`, then drag-and-drop `debug.txt` onto the new GitHub issue.
@@ -157,22 +158,36 @@ Full command reference: **[docs/CLI.md](docs/CLI.md)**.
 | ![Wake-up features](docs/images/edit-alarm-features.png) | ![Hand raise](docs/images/hand-raise.png) | ![Sleep history](docs/images/sleep-history.png) |
 
 Pre-built signed APKs are attached to each release on the
-**[Releases page](https://github.com/hairyfred/Libreshock/releases)** — grab
+**[Releases page](https://github.com/hairyfred/LibreShock/releases)** — grab
 the `libreshock-vX.Y.Z.apk` from the latest release, transfer to your phone,
 and install (you'll need to allow installs from unknown sources).
 What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 To build it yourself: project lives under `android/`. Open in Android Studio,
 build, and install on a connected phone with USB debugging on. Min SDK 26
-(Android 8.0).
+(Android 8.0). Or from the command line, with Android Studio's bundled JDK
+on `JAVA_HOME`:
+
+```
+cd android
+./gradlew :app:installDebug
+./gradlew :app:testDebugUnitTest
+```
+
+The unit tests check the Kotlin protocol code against captured vendor-app
+packets and real watch data (alarms, timer/stopwatch, sleep history), the
+same checks `scripts/verify_combos.py` runs for the Python side.
 
 Permissions: `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT` (API 31+); falls
 back to `ACCESS_FINE_LOCATION` on older Android. `POST_NOTIFICATIONS`
-(Android 13+) for the alarm-firing notification. `INTERNET` is declared
-but only used by the opt-in update checker — no data is sent to GitHub,
-just a GET on the public Releases API. `CAMERA` is requested by zxing
-the first time you trigger a QR-guarded alarm scan. All runtime-
-requested except `INTERNET` (normal permission, granted at install).
+(Android 13+) for the alarm-firing notification. `INTERNET` is used only
+by two opt-in features: the update check (a plain GET on GitHub's public
+Releases API, nothing about you is sent) and the Remote API server on
+your local network. `FOREGROUND_SERVICE` keeps the Remote API and
+background alarm notifications running when they're switched on.
+`CAMERA` is requested the first time you scan a QR-guarded alarm.
+Bluetooth, location, notification and camera permissions are asked for
+at runtime; `INTERNET` and `FOREGROUND_SERVICE` are granted at install.
 
 ### Limitations
 
@@ -195,25 +210,17 @@ QR-code or Puzzle guarantor, tap the notification to open the app and
 complete the gate in the in-app dialog. Stop and Snooze actions in the
 notification work directly when the app is killed.
 
-From the command line, with Android Studio's bundled JDK on `JAVA_HOME`:
-
-```
-cd android
-./gradlew :app:installDebug
-./gradlew :app:testDebugUnitTest
-```
-
-The unit tests verify the Kotlin protocol output byte-matches captured
-vendor-app packets (alarms, timer/stopwatch, sleep-history decode) —
-same validation as `scripts/verify_combos.py` for the Python
-implementation.
-
 ## Repository layout
 
 ```
 libreshock.py        Python CLI (reference implementation)
 libreshock_server.py Optional aiohttp HTTP server exposing the Remote API
 parse_btsnoop.py     btsnoop_hci.log parser used during RE
+CHANGELOG.md         What changed in each release
+docs/
+  CLI.md                       Full Python CLI reference
+  API.md                       Remote API reference
+  btsnoop-capture.md           How to capture Bluetooth traffic for new models
 android/             Kotlin / Compose Android app
   app/src/main/.../ble/        Protocol + BLE wrapper
   app/src/main/.../ui/         Compose screens
@@ -223,6 +230,7 @@ scripts/
   verify_combos.py             Byte-exact test vs captured vendor packets
   parse_alarm_packet.py        Decode a single packet
   timeline.py                  Chronological dump of writes/notifications
+  dump_services.py             List every BLE service/characteristic on a watch
   decode_sleep_capture.py      Reassemble + decode sleep-history response from a btsnoop
   generate_qr.py               Regenerate the bundled alarm-stop QR PNG
 docs/images/libreshock-qr.png  Printable alarm-stop QR (QR guarantor)
