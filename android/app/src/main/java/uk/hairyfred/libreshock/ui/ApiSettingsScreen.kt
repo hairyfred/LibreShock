@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -61,6 +63,10 @@ fun ApiSettingsScreen(
         mutableStateOf(prefs.getInt(ApiAuth.PREF_PORT, ApiAuth.DEFAULT_PORT).toString())
     }
     var token by remember { mutableStateOf(ApiAuth.getOrCreateToken(prefs)) }
+    // Token is hidden by default (screenshots, shoulder-surfing); the eye
+    // icon reveals it. Copy always copies the real token.
+    var showToken by remember { mutableStateOf(false) }
+    val tokenInExamples = if (showToken) token else "<token>"
 
     Column(
         modifier = Modifier
@@ -150,12 +156,22 @@ fun ApiSettingsScreen(
                         "the server is running.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                Text(
-                    token,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text(
+                        if (showToken) token else "•".repeat(minOf(token.length, 24)),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    androidx.compose.material3.IconButton(onClick = { showToken = !showToken }) {
+                        androidx.compose.material3.Icon(
+                            if (showToken) androidx.compose.material.icons.Icons.Filled.VisibilityOff
+                            else androidx.compose.material.icons.Icons.Filled.Visibility,
+                            contentDescription = if (showToken) "Hide token" else "Show token",
+                        )
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
                         copyToClipboard(context, "LibreShock API token", token)
@@ -184,7 +200,7 @@ fun ApiSettingsScreen(
                 Text(
                     "# Linux / macOS / Git Bash:\n" +
                         "curl -X POST http://$host:$port/api/v1/vibrate " +
-                        "\\\n  -H 'Authorization: Bearer $token' " +
+                        "\\\n  -H 'Authorization: Bearer $tokenInExamples' " +
                         "\\\n  -H 'Content-Type: application/json' " +
                         "\\\n  -d '{\"intensity\": 50}'",
                     style = MaterialTheme.typography.bodySmall,
@@ -197,7 +213,7 @@ fun ApiSettingsScreen(
                         "# JSON-body quoting on Windows is finicky.\n" +
                         "Invoke-RestMethod -Method Post `\n" +
                         "  -Uri http://$host:$port/api/v1/vibrate `\n" +
-                        "  -Headers @{ Authorization='Bearer $token' } `\n" +
+                        "  -Headers @{ Authorization='Bearer $tokenInExamples' } `\n" +
                         "  -ContentType 'application/json' `\n" +
                         "  -Body '{\"intensity\": 50}'",
                     style = MaterialTheme.typography.bodySmall,

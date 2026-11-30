@@ -42,10 +42,11 @@ Two interfaces:
 - Configure the watch's Timer and Stopwatch with one or more recurring
   stim intervals (vibe / beep / zap, every N seconds)
 - List sleep sessions stored on the watch and decode per-night summaries
-  (bedtime, wake-up, Awake/Sleep/Deep totals). The watch only records
-  3 stages; an optional setting (default off) applies an approximate
-  Light/REM split phone-side, labelled with `≈` to show it isn't byte-
-  exact to the vendor's proprietary algorithm. Android adds a per-night
+  (bedtime, wake-up, Awake/Sleep/Deep totals). Total time matches the
+  vendor app exactly and Awake/Deep come within about 5 minutes; times
+  the watch wasn't worn are skipped. An optional setting (default off)
+  estimates Light/REM, labelled with `≈` since the vendor works that out
+  on its servers. Android adds a per-night
   detail screen with a multi-coloured line-graph sleep chart and a
   Save raw bytes button (system file picker) for offline analysis.
 - Stop or snooze a currently-firing alarm from the phone / desktop
@@ -72,11 +73,13 @@ Two interfaces:
   alarm CRUD UI with Material 3 TimePicker, in-app alarm-fire dialog
   plus a system notification with Stop / Snooze actions (works while the
   app is in the background — see *Limitations* below)
-- *(Android only)* Opt-in **update check** — Settings → "Check for
-  updates automatically" pings the GitHub Releases API once a day and
-  shows a snackbar with a link to the Releases page when a new tag is
-  available. Off by default; turning it on deep-links to system app
-  info so you can confirm LibreShock is allowed to use the network.
+- *(Android only)* Opt-in **update check** — the first time you open the
+  app it asks whether to check for updates automatically; change it any
+  time in Settings → "Check for updates automatically". When on, it pings
+  the GitHub Releases API once a day and shows a snackbar with a link to
+  the Releases page when a new version is out. Turning it on in Settings
+  deep-links to system app info so you can confirm LibreShock is allowed
+  to use the network.
 - Opt-in **Remote API** — an HTTP server that lets other devices on your
   network (Home Assistant, scripts, smart-home gear, etc.) trigger
   vibrate / beep / zap / alarm-stop on the watch. Token-authenticated,

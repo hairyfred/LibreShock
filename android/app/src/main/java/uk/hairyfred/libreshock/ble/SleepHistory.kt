@@ -26,16 +26,14 @@ import java.nio.ByteOrder
  *  sub_op is 0x3f for the first session and 0x7f for the rest. Timestamps
  *  are Unix epoch seconds UTC, anchored near each tracked sleep window.
  *
- *  Per-session body has TWO formats (mirrors libreshock.py):
- *  1) Older summary: top-level `0x21 <len:1> 0000 <bedtime-u32> <activity-bytes>`
- *     wrappers. Each activity byte = one 5-min window's motion intensity
- *     (0..255). Phone-side thresholding produces Awake/Sleep/Deep.
- *  2) Current-night rich: `0x10 0x03 <dur:u16-LE> <stage:1>` segments with
- *     stage codes 0x11 (Sleep), 0x21 (Deep), 0x41/0x51 (Awake).
- *
- *  Light/REM split is a phone-side ESTIMATE — Pavlok uses a proprietary
- *  algorithm we don't have access to. The toggle in the UI lets users
- *  opt into the approximation.
+ *  Per-session body (decoded Nov 30 2026, mirrors libreshock.py): a flat
+ *  stream of `<type:1> <n:1> <u16-LE> <n bytes>` records. Sleep periods are
+ *  0x21 records: `<start:u32> <duration s:u16> <2 bytes> <activity byte per
+ *  ~5 min>`. Stages are classified per 15-minute epoch (3 bytes summed):
+ *  Deep < 10, Awake >= 200, REM 70..199, else Light. Deep/Awake match the
+ *  vendor app on the reference nights; Light/REM is an approximation and
+ *  stays opt-in. Periods that are mostly exact zeros are the watch lying
+ *  off the wrist and are skipped.
  */
 
 /** One stored sleep session on the watch. The body is opaque (raw bytes)
@@ -100,16 +98,11 @@ internal fun buildSleepRequest(queryType: Int, sessionId: Int, rangeEnd: Boolean
 
 // ---------- Per-night decoder ----------
 
-private const val STAGE_DEEP = 0x21
-private val STAGE_AWAKE_CODES = setOf(0x41, 0x51)
-private val STAGE_SLEEP_CODES = setOf(0x11, 0x13)
-
-/** Activity-byte thresholds for the older summary format.
- *  Derived from grid search vs ground-truth screenshots — approximate fit. */
-private const val ACTIVITY_DEEP_MAX = 2     // < 2 → Deep
-private const val ACTIVITY_AWAKE_MIN = 60   // >= 60 → Awake
-private const val REM_FRACTION_OF_SLEEP = 0.40
-private const val WINDOW_SECONDS = 300L
+private const val EPOCH_BYTES = 3                // 3 x ~5 min = 15-minute epoch
+private const val EPOCH_DEEP_MAX = 10            // epoch sum < 10 -> Deep
+private const val EPOCH_AWAKE_MIN = 200          // >= 200 -> Awake
+private const val EPOCH_REM_MIN = 70             // 70..199 -> REM (split on)
+private const val NOT_WORN_ZERO_FRACTION = 0.5   // >= half zero bytes -> not worn
 
 /** A discrete stage label on the sleep chart. SLEEP is the combined
  *  Light+REM bucket emitted when the approximate split is off. */
@@ -123,7 +116,7 @@ data class SleepTimelineEntry(
     val stage: SleepStage,
 )
 
-/** One night of sleep extracted from a session body. */
+/** One sleep period (a 0x21 record). */
 data class SleepNight(
     /** Unix epoch seconds (UTC). */
     val bedtimeSeconds: Long,
@@ -135,21 +128,38 @@ data class SleepNight(
     /** 0 unless [approximateSplit] is true. */
     val lightSeconds: Int = 0,
     val remSeconds: Int = 0,
-    /** True if light/rem were estimated via a phone-side heuristic. */
+    /** True if light/rem were estimated (opt-in). */
     val approximateSplit: Boolean = false,
-    /** Per-run stage timeline in chronological order. Empty if the
-     *  decoder couldn't synthesise one. */
+    /** Per-run stage timeline in chronological order. */
     val timeline: List<SleepTimelineEntry> = emptyList(),
 ) {
     val durationSeconds: Long get() = wakeTimeSeconds - bedtimeSeconds
 }
 
-/** Read a u32-LE at [offset] in [body]. */
-private fun u32(body: ByteArray, offset: Int): Long =
-    ((body[offset].toLong() and 0xFFL)) or
-        ((body[offset + 1].toLong() and 0xFFL) shl 8) or
-        ((body[offset + 2].toLong() and 0xFFL) shl 16) or
-        ((body[offset + 3].toLong() and 0xFFL) shl 24)
+/** One `<type> <n> <u16> <n bytes>` record from a session body. */
+internal class SleepRecord(val type: Int, val u16: Int, val data: ByteArray)
+
+/** Split a session body into records. Mirrors libreshock.py's iter_sleep_records. */
+internal fun sleepRecords(body: ByteArray): List<SleepRecord> {
+    val out = mutableListOf<SleepRecord>()
+    var p = 0
+    while (p + 4 <= body.size) {
+        val t = body[p].toInt() and 0xFF
+        val n = body[p + 1].toInt() and 0xFF
+        if (p + 4 + n > body.size) break
+        val u16 = (body[p + 2].toInt() and 0xFF) or ((body[p + 3].toInt() and 0xFF) shl 8)
+        out.add(SleepRecord(t, u16, body.copyOfRange(p + 4, p + 4 + n)))
+        p += 4 + n
+    }
+    return out
+}
+
+/** True if the activity bytes look like the watch was off the wrist. */
+internal fun sleepPeriodNotWorn(activity: ByteArray): Boolean {
+    if (activity.isEmpty()) return true
+    val zeros = activity.count { it.toInt() == 0 }
+    return zeros.toDouble() / activity.size >= NOT_WORN_ZERO_FRACTION
+}
 
 /** Compress consecutive same-stage entries into one run. */
 private fun compressRuns(entries: List<SleepTimelineEntry>): List<SleepTimelineEntry> {
@@ -170,230 +180,84 @@ private fun compressRuns(entries: List<SleepTimelineEntry>): List<SleepTimelineE
     return out
 }
 
-private fun classifyActivityNight(
-    bedtime: Long,
-    activityBytes: ByteArray,
+/** Decode one sleep period. Stage totals add up to [durationSeconds].
+ *  Mirrors libreshock.py's decode_sleep_period. */
+internal fun decodeSleepPeriod(
+    startSeconds: Long,
+    durationSeconds: Int,
+    activity: ByteArray,
     estimateRemSplit: Boolean,
 ): SleepNight {
-    // Per-window classification (chronological order preserved).
-    val raw = IntArray(activityBytes.size)
-    var awakeCount = 0; var sleepCount = 0; var deepCount = 0
-    for ((i, b) in activityBytes.withIndex()) {
-        val v = b.toInt() and 0xFF
-        raw[i] = when {
-            v < ACTIVITY_DEEP_MAX -> { deepCount++; 0 }   // 0=Deep
-            v >= ACTIVITY_AWAKE_MIN -> { awakeCount++; 2 } // 2=Awake
-            else -> { sleepCount++; 1 }                    // 1=Sleep
-        }
-    }
-    val windowSec = WINDOW_SECONDS.toInt()
-    val deepS = deepCount * windowSec
-    val awakeS = awakeCount * windowSec
-    val sleepS = sleepCount * windowSec
-    val wakeTs = bedtime + activityBytes.size * WINDOW_SECONDS
-
-    // Build the timeline. When approximate-split is on, mark the
-    // chronologically-last 40% of Sleep windows as REM, the rest as Light.
-    val splitOn = estimateRemSplit && sleepCount > 0
-    val nRem = if (splitOn) (sleepCount * REM_FRACTION_OF_SLEEP).toInt() else 0
-    val remStartSleepIdx = sleepCount - nRem  // sleep-index from which REM begins
-    var sleepIdx = 0
+    val secsPerByte = if (activity.isEmpty()) 0.0 else durationSeconds.toDouble() / activity.size
+    var awake = 0.0; var rem = 0.0; var light = 0.0; var deep = 0.0
     val entries = mutableListOf<SleepTimelineEntry>()
-    for (i in raw.indices) {
-        val stage = when (raw[i]) {
-            0 -> SleepStage.DEEP
-            2 -> SleepStage.AWAKE
+    var offset = 0.0
+    var i = 0
+    while (i < activity.size) {
+        val end = minOf(i + EPOCH_BYTES, activity.size)
+        val n = end - i
+        var sum = 0
+        for (k in i until end) sum += activity[k].toInt() and 0xFF
+        // Scale a trailing partial epoch up to a full epoch's worth.
+        val total = sum.toDouble() * EPOCH_BYTES / n
+        val secs = n * secsPerByte
+        val stage = when {
+            total < EPOCH_DEEP_MAX -> { deep += secs; SleepStage.DEEP }
+            total >= EPOCH_AWAKE_MIN -> { awake += secs; SleepStage.AWAKE }
+            total >= EPOCH_REM_MIN -> {
+                rem += secs
+                if (estimateRemSplit) SleepStage.REM else SleepStage.SLEEP
+            }
             else -> {
-                val s = if (splitOn) {
-                    if (sleepIdx >= remStartSleepIdx) SleepStage.REM else SleepStage.LIGHT
-                } else SleepStage.SLEEP
-                sleepIdx++
-                s
+                light += secs
+                if (estimateRemSplit) SleepStage.LIGHT else SleepStage.SLEEP
             }
         }
-        entries.add(SleepTimelineEntry(
-            offsetSeconds = i * windowSec,
-            durationSeconds = windowSec,
-            stage = stage,
-        ))
+        val startOff = Math.round(offset).toInt()
+        offset += secs
+        entries.add(SleepTimelineEntry(startOff, Math.round(offset).toInt() - startOff, stage))
+        i = end
     }
-    val timeline = compressRuns(entries)
-
-    val remS = nRem * windowSec
-    val lightS = if (splitOn) (sleepCount - nRem) * windowSec else 0
+    val sleepS = Math.round(rem + light).toInt()
+    val remS = if (estimateRemSplit) Math.round(rem).toInt() else 0
     return SleepNight(
-        bedtimeSeconds = bedtime,
-        wakeTimeSeconds = wakeTs,
-        awakeSeconds = awakeS,
+        bedtimeSeconds = startSeconds,
+        wakeTimeSeconds = startSeconds + durationSeconds,
+        awakeSeconds = Math.round(awake).toInt(),
         sleepSeconds = sleepS,
-        deepSeconds = deepS,
-        lightSeconds = lightS,
+        deepSeconds = Math.round(deep).toInt(),
+        lightSeconds = if (estimateRemSplit) sleepS - remS else 0,
         remSeconds = remS,
-        approximateSplit = splitOn,
-        timeline = timeline,
+        approximateSplit = estimateRemSplit,
+        timeline = compressRuns(entries),
     )
 }
 
-/** Decode a session body into per-night summaries.
+/** Decode a session body into its sleep periods (0x21 records), skipping
+ *  periods where the watch wasn't worn. Mirrors libreshock.py's
+ *  parse_sleep_session_body.
  *
- *  When [estimateRemSplit] is true, the Sleep band is further split into
- *  Light + REM via a phone-side approximation (the vendor's classifier is
- *  proprietary). Resulting nights are marked `approximateSplit = true` so
- *  the UI can render an "≈" qualifier.
+ *  When [estimateRemSplit] is true, the Sleep band is split into Light +
+ *  REM (approximate; the vendor app works this out on its servers).
+ *  Resulting nights are marked `approximateSplit = true` so the UI can
+ *  render an "≈" qualifier.
  */
+@Suppress("UNUSED_PARAMETER")
 fun decodeSleepNights(
     body: ByteArray,
     sessionTimestampSeconds: Long,
     estimateRemSplit: Boolean = false,
-): List<SleepNight> {
-    val nights = mutableListOf<SleepNight>()
-    val consumed = BooleanArray(body.size)
-    val window = 14L * 86400L
-    val lo = sessionTimestampSeconds - window
-    val hi = sessionTimestampSeconds + window
-
-    // Pass 1: top-level 0x21 wrappers with embedded bedtime u32.
-    var pos = 0
-    while (pos + 2 <= body.size) {
-        val op = body[pos].toInt() and 0xFF
-        val ln = body[pos + 1].toInt() and 0xFF
-        val end = pos + 2 + ln
-        if (end > body.size) break
-        if (op == 0x21 && ln >= 10) {
-            val ts = u32(body, pos + 4)
-            if (ts in lo..hi) {
-                val activity = body.sliceArray((pos + 8) until end)
-                if (activity.isNotEmpty()) {
-                    nights.add(classifyActivityNight(ts, activity, estimateRemSplit))
-                    for (i in pos until end) consumed[i] = true
-                }
-            }
+): List<SleepNight> =
+    sleepRecords(body)
+        .filter { it.type == 0x21 && it.data.size >= 9 }
+        .mapNotNull { r ->
+            val start = (r.data[0].toLong() and 0xFF) or
+                ((r.data[1].toLong() and 0xFF) shl 8) or
+                ((r.data[2].toLong() and 0xFF) shl 16) or
+                ((r.data[3].toLong() and 0xFF) shl 24)
+            val duration = (r.data[4].toInt() and 0xFF) or ((r.data[5].toInt() and 0xFF) shl 8)
+            val activity = r.data.copyOfRange(8, r.data.size)
+            if (sleepPeriodNotWorn(activity)) null
+            else decodeSleepPeriod(start, duration, activity, estimateRemSplit)
         }
-        pos = end
-    }
-
-    // Pass 2: recursive walk for 0x10/3 leaf events outside summary records.
-    // Collect segments in chronological order so we can build a timeline.
-    val segments = mutableListOf<Pair<SleepStage, Int>>()  // (stage, duration)
-
-    fun walk(start: Int, endIdx: Int) {
-        var p = start
-        while (p + 2 <= endIdx) {
-            val o = body[p].toInt() and 0xFF
-            val l = body[p + 1].toInt() and 0xFF
-            if (p + 2 + l > endIdx) break
-            var insideConsumed = false
-            for (i in p until (p + 2 + l)) {
-                if (i < consumed.size && consumed[i]) {
-                    insideConsumed = true
-                    break
-                }
-            }
-            if (insideConsumed) {
-                p += 2 + l
-                continue
-            }
-            if (o == 0x10 && l == 3) {
-                val dur = (body[p + 2].toInt() and 0xFF) or
-                    ((body[p + 3].toInt() and 0xFF) shl 8)
-                val stageByte = body[p + 4].toInt() and 0xFF
-                val stage = when {
-                    stageByte == STAGE_DEEP -> SleepStage.DEEP
-                    stageByte in STAGE_AWAKE_CODES -> SleepStage.AWAKE
-                    stageByte in STAGE_SLEEP_CODES -> SleepStage.SLEEP
-                    else -> null
-                }
-                if (stage != null && dur > 0) {
-                    segments.add(stage to dur)
-                }
-            } else if (l >= 5) {
-                walk(p + 2, p + 2 + l)
-            }
-            p += 2 + l
-        }
-    }
-    walk(0, body.size)
-
-    val awake = segments.filter { it.first == SleepStage.AWAKE }.sumOf { it.second }
-    val sleepTot = segments.filter { it.first == SleepStage.SLEEP }.sumOf { it.second }
-    val deep = segments.filter { it.first == SleepStage.DEEP }.sumOf { it.second }
-
-    if (segments.isNotEmpty() && (awake + sleepTot + deep) > 0) {
-        val tsList = mutableListOf<Long>()
-        for (i in 0 until body.size - 4) {
-            val v = u32(body, i)
-            if (v in lo..hi && v != sessionTimestampSeconds) tsList.add(v)
-        }
-        tsList.sort()
-        var bedtime = 0L
-        var wake = 0L
-        outer@ for (i in tsList.indices) {
-            for (j in (i + 1) until tsList.size) {
-                val delta = tsList[j] - tsList[i]
-                if (delta in (3L * 3600 + 1800)..(14L * 3600)) {
-                    bedtime = tsList[i]
-                    wake = tsList[j]
-                    break@outer
-                }
-            }
-        }
-        if (bedtime == 0L) {
-            bedtime = sessionTimestampSeconds
-            wake = sessionTimestampSeconds + awake + sleepTot + deep
-        }
-
-        // Mark the chronologically-last 40% of Sleep time as REM.
-        val splitOn = estimateRemSplit && sleepTot > 0
-        val remTarget = if (splitOn) (sleepTot * REM_FRACTION_OF_SLEEP).toInt() else 0
-        // Walk in REVERSE, marking sleep segments as REM until quota hit.
-        val newSegments = segments.toMutableList()
-        if (splitOn) {
-            var remRemaining = remTarget
-            for (i in newSegments.indices.reversed()) {
-                if (remRemaining <= 0) break
-                val (st, dur) = newSegments[i]
-                if (st != SleepStage.SLEEP) continue
-                if (dur <= remRemaining) {
-                    newSegments[i] = SleepStage.REM to dur
-                    remRemaining -= dur
-                } else {
-                    // Split: tail becomes REM, head stays as LIGHT.
-                    newSegments[i] = SleepStage.LIGHT to (dur - remRemaining)
-                    newSegments.add(i + 1, SleepStage.REM to remRemaining)
-                    remRemaining = 0
-                }
-            }
-            // Remaining unmarked SLEEP segments are LIGHT.
-            for (i in newSegments.indices) {
-                if (newSegments[i].first == SleepStage.SLEEP) {
-                    newSegments[i] = SleepStage.LIGHT to newSegments[i].second
-                }
-            }
-        }
-
-        // Build timeline with cumulative offsets.
-        val entries = mutableListOf<SleepTimelineEntry>()
-        var off = 0
-        for ((stage, dur) in newSegments) {
-            entries.add(SleepTimelineEntry(off, dur, stage))
-            off += dur
-        }
-        val timeline = compressRuns(entries)
-
-        val remS = if (splitOn) remTarget else 0
-        val lightS = if (splitOn) sleepTot - remTarget else 0
-        nights.add(SleepNight(
-            bedtimeSeconds = bedtime,
-            wakeTimeSeconds = wake,
-            awakeSeconds = awake,
-            sleepSeconds = sleepTot,
-            deepSeconds = deep,
-            lightSeconds = lightS,
-            remSeconds = remS,
-            approximateSplit = splitOn,
-            timeline = timeline,
-        ))
-    }
-
-    return nights.sortedBy { it.bedtimeSeconds }
-}
+        .sortedBy { it.bedtimeSeconds }

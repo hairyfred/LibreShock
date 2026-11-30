@@ -249,9 +249,10 @@ Flags:
 
 ## Sleep tracking
 
-The watch logs sleep data when tracking is on. Its on-board classifier
-emits three stages (Awake / Sleep / Deep) — the vendor app applies a
-proprietary post-classifier on top to derive the fourth (Light vs REM).
+The watch logs sleep data when tracking is on: when each sleep period
+started, how long it lasted, and a motion level for every 5 minutes.
+LibreShock turns that into Awake / Sleep / Deep, plus an optional
+Light / REM split.
 Time-range scheduling (e.g. "track only between midnight and 5 AM") is
 entirely phone-side — the BLE command is just on / off.
 
@@ -290,12 +291,14 @@ python libreshock.py sleep --dump-session 77
 ```
 
 Each session covers about a week of tracking (one session can contain
-multiple nights). The watch only stores three stages —
-**Awake / Sleep / Deep**. The vendor app applies a proprietary classifier
-to split Sleep into Light + REM; pass `--estimate-rem` to apply
-LibreShock's own approximation (lowest-activity 40% of the Sleep band →
-REM). Approximate values are printed with a `≈` qualifier and are not
-byte-exact to the vendor app.
+multiple nights). Each night's total time matches the vendor app exactly,
+and Awake and Deep come within about 5 minutes of it. Periods where the
+watch wasn't on your wrist (e.g. charging) are skipped and noted.
+
+The vendor app works out Light vs REM on its own servers. Pass
+`--estimate-rem` for LibreShock's estimate based on how much you moved
+in each 15 minutes. It's usually within 15–30 minutes of the vendor's
+numbers and is printed with a `≈` qualifier.
 
 ## Timer & Stopwatch
 

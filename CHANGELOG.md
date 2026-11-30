@@ -3,6 +3,32 @@
 User-facing changes in each release. The release workflow copies the
 section for a tag (e.g. `## v0.2.3`) to the top of its GitHub Release.
 
+## v0.2.5 (2026-11-30)
+
+### Added
+- **Choose update checks on first open.** The first time you open the app
+  it asks whether to check GitHub for new versions automatically (once a
+  day; nothing about you is sent). You can change it any time in Settings
+  → Check for updates automatically. Existing users are asked once too,
+  unless they'd already turned it on.
+
+### Fixed
+- **Sleep history is now much more accurate.** The sleep data was being
+  read slightly out of step, so stages were off by up to an hour.
+  Re-decoded from scratch: each night's total time now matches the vendor
+  app exactly, and Awake / Deep come within about 5 minutes (they were off
+  by up to 55 minutes). The Light / REM estimate is also much closer.
+- **No more fake "sleep" while the watch is charging.** Long stretches
+  where the watch wasn't on your wrist used to show up as many hours of
+  deep sleep. They're now skipped.
+- **Sleep history "Load" button looked dead.** It now shows a spinner while
+  the session loads from the watch, and an error if it can't be read.
+
+### Changed
+- **Remote API token is hidden by default.** Settings → Remote API shows
+  dots instead of the token (and `<token>` in the example commands); tap
+  the eye icon to reveal it. Copy still copies the real token.
+
 ## v0.2.4 (2026-11-30)
 
 ### Added

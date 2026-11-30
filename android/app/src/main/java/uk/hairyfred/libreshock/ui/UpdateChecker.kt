@@ -39,7 +39,7 @@ sealed interface UpdateCheckResult {
  */
 object UpdateChecker {
     private const val OWNER = "hairyfred"
-    private const val REPO = "Libreshock"
+    private const val REPO = "LibreShock"
     private const val API_URL = "https://api.github.com/repos/$OWNER/$REPO/releases/latest"
     const val RELEASES_PAGE_URL = "https://github.com/$OWNER/$REPO/releases"
 
@@ -48,6 +48,24 @@ object UpdateChecker {
      *  users block at the system level. */
     const val PREF_AUTO_CHECK = "update_check_enabled"
     const val AUTO_CHECK_DEFAULT = false
+
+    /** Pref key: the user has answered the one-time "check for updates
+     *  automatically?" question (shown on first open). */
+    const val PREF_ASKED = "update_check_asked"
+
+    /** True if we should show the one-time question: never answered, and
+     *  not already switched on in Settings (e.g. by an older version). */
+    fun shouldAsk(prefs: SharedPreferences): Boolean =
+        !prefs.getBoolean(PREF_ASKED, false) &&
+            !prefs.getBoolean(PREF_AUTO_CHECK, AUTO_CHECK_DEFAULT)
+
+    /** Record the user's answer to the one-time question. */
+    fun recordChoice(prefs: SharedPreferences, autoCheck: Boolean) {
+        prefs.edit()
+            .putBoolean(PREF_ASKED, true)
+            .putBoolean(PREF_AUTO_CHECK, autoCheck)
+            .apply()
+    }
 
     /** Pref key for the unix-ms timestamp of the last successful check. */
     private const val PREF_LAST_CHECK_MS = "update_last_check_ms"

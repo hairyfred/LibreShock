@@ -162,8 +162,9 @@ fun SleepNightDetailScreen(
                     )
                     if (night.approximateSplit) {
                         Text(
-                            "REM and Light are approximate — the vendor's classifier is " +
-                                "proprietary so LibreShock applies its own heuristic.",
+                            "REM and Light are estimated from how much you moved in each " +
+                                "15 minutes. The vendor app works them out on its servers, " +
+                                "so expect differences of 15–30 minutes.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             lineHeight = TextUnit(18f, TextUnitType.Sp),

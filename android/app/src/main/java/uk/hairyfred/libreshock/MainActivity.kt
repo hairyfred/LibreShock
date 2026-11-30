@@ -494,10 +494,47 @@ fun AppRoot() {
         }
     }
 
+    // First open: ask once whether to check for updates automatically. The
+    // answer sets the same pref as the Settings toggle.
+    var askUpdateCheck by remember {
+        mutableStateOf(uk.hairyfred.libreshock.ui.UpdateChecker.shouldAsk(prefs))
+    }
+    // Bumped when the user opts in, so the check below runs straight away.
+    var updateCheckTrigger by remember { mutableStateOf(0) }
+    if (askUpdateCheck) {
+        AlertDialog(
+            // Tapping outside = "not now": ask again next time.
+            onDismissRequest = { askUpdateCheck = false },
+            title = { Text("Check for updates?") },
+            text = {
+                Text(
+                    "LibreShock can check GitHub once a day for a new version and " +
+                        "tell you when one is out. It only asks GitHub for the latest " +
+                        "version number; nothing about you or your watch is sent.\n\n" +
+                        "You can change this any time in Settings.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    uk.hairyfred.libreshock.ui.UpdateChecker.recordChoice(prefs, autoCheck = true)
+                    askUpdateCheck = false
+                    updateCheckTrigger++
+                }) { Text("Check automatically") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    uk.hairyfred.libreshock.ui.UpdateChecker.recordChoice(prefs, autoCheck = false)
+                    askUpdateCheck = false
+                }) { Text("No thanks") }
+            },
+        )
+    }
+
     // Background check for newer GitHub releases. Rate-limited to once per
-    // 24h via SharedPreferences, opt-out via Settings → "Check for updates
-    // automatically". Tapping the snackbar action opens the releases page.
-    LaunchedEffect(Unit) {
+    // 24h via SharedPreferences, opt-in (first-open question or Settings →
+    // "Check for updates automatically"). Tapping the snackbar action opens
+    // the releases page.
+    LaunchedEffect(updateCheckTrigger) {
         if (uk.hairyfred.libreshock.ui.UpdateChecker.shouldAutoCheck(prefs)) {
             val res = uk.hairyfred.libreshock.ui.UpdateChecker.check(
                 currentVersion = uk.hairyfred.libreshock.BuildConfig.VERSION_NAME,
@@ -1346,8 +1383,8 @@ private fun SettingsScreen(
                     }
                     Switch(checked = updateCheckEnabled, onCheckedChange = { wantOn ->
                         updateCheckEnabled = wantOn
-                        prefs.edit { putBoolean(
-                            uk.hairyfred.libreshock.ui.UpdateChecker.PREF_AUTO_CHECK, wantOn) }
+                        // Counts as answering the first-open question too.
+                        uk.hairyfred.libreshock.ui.UpdateChecker.recordChoice(prefs, wantOn)
                         // When the user opts in, deep-link to the app's
                         // system Settings page so they can confirm network
                         // access is allowed — the most common reason an

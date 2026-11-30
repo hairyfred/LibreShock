@@ -75,51 +75,74 @@ class SleepHistoryTest {
         assertArrayEquals(bytes(0x44, 0x55, 0x66), sessions[1].body)
     }
 
+    private fun hex(h: String) = ByteArray(h.length / 2) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+
+    // Real 0x21 sleep records read from a watch. The vendor app showed
+    // (minutes): May 14 total 470, Awake 15, REM 165, Light 165, Deep 135;
+    // May 15 total 426, Awake 30, REM 105, Light 255, Deep 45.
+    // Expected values below are libreshock.py's output for the same bytes.
+    private val may14 = hex(
+        "216400008ffb046a326e1c8b4e0100000000000300000101000201010e520231290154040203000c4a37010901" +
+        "4b2023022b68000109000101000000000011011d090e03020e03090302040403030302044f0a56024f073d0100" +
+        "01210101390501055502033fb468"
+    )
+    private val may15 = hex(
+        "215cac11604e066a0464020e0303050105050201020247030f020302020401020f021c0303030f040416010118" +
+        "0506012a0516062803010000012c0501010f0d120138501f024502003a01010d4f0449042b240102ff04090450" +
+        "600536509051"
+    )
+    // 13.6 h of almost all zeros: the watch charging, not sleep.
+    private val notWorn = hex(
+        "21aa940ef6ef0b6bf8bf0f7b0400000000000000000000000000000000000400000000000000000003000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000004000000000000000000000000000000000000000000000300000004000400000000000000000004" +
+        "000303000004000004000000000000000000000000000000000000000400000000000300000000040080"
+    )
+
     @Test
-    fun decodesActivityNightInto3Stages() {
-        // Construct a session body with one 0x21 wrapper: bedtime = some
-        // anchor + 10 activity bytes (mix of Deep/Sleep/Awake samples).
-        val anchor = 1778711439L  // 2026-05-13 23:30:39 BST
-        val bedtimeLE = bytes(
-            (anchor and 0xff).toInt(),
-            ((anchor shr 8) and 0xff).toInt(),
-            ((anchor shr 16) and 0xff).toInt(),
-            ((anchor shr 24) and 0xff).toInt(),
-        )
-        // 2 Awake (high), 4 Sleep (mid), 4 Deep (zero)
-        val activity = bytes(100, 90, 10, 20, 30, 40, 0, 0, 1, 0)
-        val wrapper = bytes(0x21, 2 + 4 + activity.size, 0, 0) + bedtimeLE + activity
-        val nights = decodeSleepNights(wrapper, anchor, estimateRemSplit = false)
-        assertEquals(1, nights.size)
-        val n = nights[0]
-        assertEquals(anchor, n.bedtimeSeconds)
-        assertEquals(anchor + 10 * 300, n.wakeTimeSeconds)
-        assertEquals(2 * 300, n.awakeSeconds)
-        assertEquals(4 * 300, n.sleepSeconds)
-        assertEquals(4 * 300, n.deepSeconds)
-        assertEquals(false, n.approximateSplit)
-        assertEquals(0, n.lightSeconds)
-        assertEquals(0, n.remSeconds)
+    fun decodesReferenceNightsLikePython() {
+        val a = decodeSleepNights(may14, 0, estimateRemSplit = true).single()
+        assertEquals(1778711439L, a.bedtimeSeconds)
+        assertEquals(28210L, a.durationSeconds)      // 7h50m, vendor total
+        assertEquals(613, a.awakeSeconds)
+        assertEquals(8279, a.deepSeconds)            // vendor 135 min
+        assertEquals(19318, a.sleepSeconds)
+        assertEquals(10119, a.lightSeconds)
+        assertEquals(9199, a.remSeconds)
+        assertTrue(a.approximateSplit)
+
+        val b = decodeSleepNights(may15, 0, estimateRemSplit = true).single()
+        assertEquals(25604L, b.durationSeconds)      // 7h06m, vendor total
+        assertEquals(1829, b.awakeSeconds)           // vendor 30 min
+        assertEquals(2743, b.deepSeconds)            // vendor 45 min
+        assertEquals(21032, b.sleepSeconds)
+        assertEquals(13717, b.lightSeconds)
+        assertEquals(7315, b.remSeconds)
     }
 
     @Test
-    fun decodesActivityNightWithEstimatedRemSplit() {
-        val anchor = 1778711439L
-        val bedtimeLE = bytes(
-            (anchor and 0xff).toInt(),
-            ((anchor shr 8) and 0xff).toInt(),
-            ((anchor shr 16) and 0xff).toInt(),
-            ((anchor shr 24) and 0xff).toInt(),
-        )
-        // 10 sleep-band bytes: 4 low-activity (REM-leaning), 6 higher (Light)
-        val activity = bytes(2, 3, 5, 7, 10, 15, 20, 25, 30, 40)
-        val wrapper = bytes(0x21, 2 + 4 + activity.size, 0, 0) + bedtimeLE + activity
-        val nights = decodeSleepNights(wrapper, anchor, estimateRemSplit = true)
-        val n = nights[0]
-        assertEquals(true, n.approximateSplit)
-        assertEquals(10 * 300, n.sleepSeconds)
-        // 40% of 10 = 4 windows -> REM 4*300, Light 6*300
-        assertEquals(4 * 300, n.remSeconds)
-        assertEquals(6 * 300, n.lightSeconds)
+    fun stagesAddUpToDurationAndTimelineCoversNight() {
+        for (rec in listOf(may14, may15)) {
+            val n = decodeSleepNights(rec, 0, estimateRemSplit = true).single()
+            assertEquals(n.durationSeconds.toInt(), n.awakeSeconds + n.sleepSeconds + n.deepSeconds)
+            val last = n.timeline.last()
+            assertEquals(n.durationSeconds.toInt(), last.offsetSeconds + last.durationSeconds)
+        }
+    }
+
+    @Test
+    fun withoutSplitLightAndRemAreCombined() {
+        val n = decodeSleepNights(may14, 0, estimateRemSplit = false).single()
+        assertEquals(19318, n.sleepSeconds)
+        assertEquals(0, n.remSeconds)
+        assertEquals(0, n.lightSeconds)
+        assertTrue(n.timeline.none { it.stage == SleepStage.REM || it.stage == SleepStage.LIGHT })
+    }
+
+    @Test
+    fun skipsPeriodsWhereWatchWasNotWorn() {
+        assertTrue(decodeSleepNights(notWorn, 0).isEmpty())
+        // Mixed into a body with a real night, only the night comes back.
+        assertEquals(1, decodeSleepNights(notWorn + may14, 0).size)
     }
 }

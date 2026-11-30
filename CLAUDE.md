@@ -608,42 +608,50 @@ sub_op = 0x3f for the first session, 0x7f for subsequent ones.
 timestamp = Unix epoch seconds UTC, monotonic across sessions.
 ```
 
-Each session covers about a week of sleep tracking (a single session can
-contain multiple nights). The watch uses **two different per-night formats**
-inside the body — both yield clean Awake / Sleep / Deep totals, but **not**
-a real Light vs REM split:
+Each session covers about a week. **Session body format (decoded Nov 30
+2026, `iter_sleep_records` / `sleepRecords`):** a flat stream of records,
+every one shaped `<type:1> <n:1> <u16-LE> <n bytes>`. (Earlier decoders
+read `<type> <len> <len bytes>`, which loses step after the first record:
+that, not bad thresholds, is why they were only ±25% accurate.)
 
-1. **Older "summary" format** (sessions covering past nights): top-level
-   `0x21 <len:1> 00 00 <bedtime:u32-LE> <activity-bytes>` wrappers, one
-   per tracked night. Each activity byte represents one **5-minute window**'s
-   motion intensity (0..255). Length of the activity-byte array = night's
-   tracked duration ÷ 5 min. Phone-side thresholds yield 3-stage:
-   `< 2 = Deep`, `≥ 60 = Awake`, otherwise Sleep.
+| Type | n | Meaning |
+|------|---|---------|
+| `0x01` | 5 | Clock anchor: `<unix time u32> <1 byte>` |
+| `0x20` | 2 | 30-minute tick, the stream's clock. u16 + 2 data bytes are an activity value, not a duration |
+| `0x22` | 3 | Companion to each `0x20` tick |
+| `0x21` | ≥8 | **Sleep period**: `<start u32> <duration s u16> <2 bytes ?> <activity byte per ~5 min>` |
+| `0x11` | 5 | Stimulus events (alarm zaps/vibes, e.g. `c0 8d 8d 42 00`); u16 = seconds since the previous event |
+| `0x10` | 3 | Live stage-change events `<stage> <seq> 00`; u16 is an offset, not a duration. Not needed: each finished period gets a `0x21` |
+| `0x02`-`0x05` | 0-4 | Small status records |
 
-2. **Current-night "rich" format** (the actively recording session, with
-   the largest sid): recursive `0x10 0x03 <dur:u16-LE> <stage:1>` segments
-   with stage codes:
-   - `0x11` → Sleep (combined Light + REM)
-   - `0x13` → rare transient (treated as Sleep)
-   - `0x21` → Deep
-   - `0x41` → Awake
-   - `0x51` → rare transient (treated as Awake)
+Clock model (verified): `0x01` sets the time and each `0x20` adds 30 min;
+every `0x21` lands within about ±20 min of its period's end.
 
-The watch does NOT separately store Light vs REM. The vendor app applies
-a **proprietary post-classifier** to split Sleep into Light + REM —
-re-implementing that exactly is not feasible without firmware access.
-LibreShock can OPTIONALLY apply its own approximation (lowest-activity
-40% of Sleep band → REM; for segment-based data, last 40% of Sleep time
-chronologically → REM). Results are flagged `approximate_split=True` so
-the UI / CLI shows them with a `≈` qualifier.
+**`0x21` duration = the vendor app's total sleep, exactly** (May 14:
+7h50m, May 15: 7h06m). Activity bytes are classified per **15-minute
+epoch** (3 bytes summed), the granularity the vendor reports in:
 
-Verified May 20 2026 against the user's vendor-app screenshots for two nights:
-- May 14 2026: 7h50m total (Awake 15 / REM 165 / Light 165 / Deep 135 min)
-- May 15 2026: 7h06m total (Awake 30 / REM 105 / Light 255 / Deep 45 min)
+| Epoch sum | Stage | vs vendor (May 14 / May 15, minutes) |
+|-----------|-------|--------------------------------------|
+| < 10 | Deep | 138 vs 135 / 46 vs 45 |
+| ≥ 200 | Awake | 10 vs 15 / 30 vs 30 |
+| 70-199 | REM (opt-in split) | 153 vs 165 / 122 vs 105 |
+| other | Light (opt-in split) | 169 vs 165 / 229 vs 255 |
 
-3-stage totals match approximately (within ~25% per stage on the worse
-night); 4-stage with the LibreShock approximation is close but not
-byte-exact to vendor-app output. The setting is OFF by default.
+(The old decoder gave Awake 70/50 and Deep 170/85 for the same nights.)
+Totals are scaled so the stages add up to the duration exactly. The
+vendor app computes stages **on its servers** (its sleep screen shows "No
+internet connection" offline), so the Light/REM split stays opt-in and
+flagged `approximate_split`.
+
+**Watch not worn:** off the wrist the activity bytes are exact zeros for
+hours. Across 35 real nights the zero fraction was ≤ 26%; off-wrist
+periods (charging etc.) were ≥ 50%. Periods with ≥ 50% zero bytes are
+skipped (`skipped_not_worn`); they used to show as 13-hour "deep sleep".
+
+Fixtures: real `0x21` records for both reference nights plus a not-worn
+period are in `SleepHistoryTest.kt`; Python and Kotlin produce identical
+numbers for them.
 
 ### Sleep tracking (service 156e0000, char 0008)
 
@@ -721,6 +729,7 @@ app/src/test/java/.../ble/AlarmProtocolTest.kt   # Byte-exact tests vs captures
 - **Main-screen stats auto-refresh**: battery + alarm list are re-read every time the app returns to the foreground and every time the user navigates back to the main screen (`refreshStats()`, skipped if one ran in the last 3 s). While the app stays open the battery alone is re-read every N seconds (Settings → Refresh battery: 10s / 20s / 30s / 1m / 5m, default 30s, pref `stats_refresh_sec`). The alarm list is deliberately not polled: a read holds the GATT mutex ~2 s and would delay instant actions. The next-alarm label is recomputed from the cached list every minute without a BLE read. All paused in the background via `repeatOnLifecycle(STARTED)`
 - **Intensity sliders** use the shared `IntensitySlider` (ui/IntensitySlider.kt): 0-100% in 10% steps like the vendor app, values rounded exactly
 - **Alarm restore prompts** (see "Local alarm backup and restore prompts" above): offers to restore the last saved list when another app replaced the watch's alarms, and to re-send it when the watch stops answering reads
+- **Update check** (`ui/UpdateChecker.kt`): opt-in daily check of the GitHub "latest release" API. First open shows a one-time "Check for updates?" dialog (`PREF_ASKED`); the answer and the Settings toggle both go through `UpdateChecker.recordChoice`. Android-only by nature: the CLI is a script you update with git
 - Every GATT read/write/descriptor op has a 5 s timeout, and pending ops are failed on disconnect, so one lost BLE callback can't hold the GATT mutex and freeze every later BLE call
 - Time entry uses Material 3 TimePicker (clock dial) in a dialog opened by tapping the time card
 - Fire/stop/snooze: when the watch fires an alarm (0x54 notification on char 5003), an in-app dialog pops up with Stop and Snooze buttons. Dialog auto-dismisses if the user stops/snoozes on the watch directly (0x55/0x56 confirmation). In addition to the in-app dialog, a system notification with Stop / Snooze actions is posted via [AlarmNotifier](app/src/main/java/uk/hairyfred/libreshock/ui/AlarmNotifier.kt) — works while the app process is alive (foreground or backgrounded), even if the dialog isn't on-screen. The notification is dismissed automatically when the watch confirms stop/snooze. Lightweight (no foreground service) — won't fire if the user swipes the app away because the BLE connection dies with the process.

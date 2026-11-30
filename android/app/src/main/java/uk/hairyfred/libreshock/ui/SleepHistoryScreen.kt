@@ -109,6 +109,11 @@ fun SleepHistoryScreen(
     var error by remember { mutableStateOf<String?>(null) }
     // Per-session body bytes are loaded on demand; null means "not yet fetched".
     var fetchedBodies by remember { mutableStateOf<Map<Int, ByteArray>>(emptyMap()) }
+    // Sessions with a Load in flight, and per-session load errors. Without
+    // these, Load gave no feedback while it queued behind the background
+    // refresh (or failed), so it looked like nothing happened.
+    var loadingSids by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var loadErrors by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var estimateRem by remember {
         mutableStateOf(prefs.getBoolean(PREFS_KEY_ESTIMATE_REM, false))
     }
@@ -186,11 +191,11 @@ fun SleepHistoryScreen(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        "The watch only records 3 stages (Awake / Sleep / Deep). " +
-                            "The vendor app uses a proprietary algorithm to split Sleep " +
-                            "into Light and REM. When this is on, LibreShock applies " +
-                            "its own approximation — values are prefixed with ≈ to " +
-                            "make clear they aren't byte-exact to the vendor app.",
+                        "The watch records how much you move every 5 minutes. The " +
+                            "vendor app splits Sleep into Light and REM on its servers. " +
+                            "When this is on, LibreShock estimates the split from your " +
+                            "movement in each 15 minutes. Values are prefixed with ≈ " +
+                            "because they can differ from the vendor app by 15–30 minutes.",
                         style = MaterialTheme.typography.bodySmall,
                         lineHeight = androidx.compose.ui.unit.TextUnit(18f,
                             androidx.compose.ui.unit.TextUnitType.Sp),
@@ -212,9 +217,9 @@ fun SleepHistoryScreen(
             fontWeight = FontWeight.Bold,
         )
         Text(
-            "Each session covers ~1 week of recordings (older nights compressed; " +
-                "the current night is full-resolution). Tap Load on a session to " +
-                "decode its per-night breakdown. Export saves raw bytes for analysis.",
+            "Each session covers about a week. Sessions load from the watch when " +
+                "you open this screen (or tap Load). Times the watch wasn't worn are " +
+                "left out. Export saves raw bytes for analysis.",
             style = MaterialTheme.typography.bodySmall,
             lineHeight = androidx.compose.ui.unit.TextUnit(18f,
                 androidx.compose.ui.unit.TextUnitType.Sp),
@@ -256,18 +261,28 @@ fun SleepHistoryScreen(
                         session = s,
                         body = body,
                         estimateRem = estimateRem,
+                        // The background refresh loads every session, so
+                        // cards waiting on it count as loading too.
+                        loading = refreshing || s.sid in loadingSids,
+                        loadError = loadErrors[s.sid],
                         onFetch = {
                             scope.launch {
+                                loadingSids = loadingSids + s.sid
+                                loadErrors = loadErrors - s.sid
                                 val raw = try {
                                     device.readSleepIndex(queryType = 0x03, sessionId = s.sid)
                                 } catch (_: Exception) { null }
-                                if (raw != null && raw.size > 14) {
-                                    val parsed = parseSleepSessions(raw)
-                                    val matched = parsed.firstOrNull { it.sid == s.sid }
-                                    if (matched != null) {
-                                        fetchedBodies = fetchedBodies + (s.sid to matched.body)
-                                    }
+                                val matched = raw?.takeIf { it.size > 14 }
+                                    ?.let { parseSleepSessions(it) }
+                                    ?.firstOrNull { it.sid == s.sid }
+                                if (matched != null) {
+                                    fetchedBodies = fetchedBodies + (s.sid to matched.body)
+                                } else if (fetchedBodies[s.sid] == null) {
+                                    loadErrors = loadErrors + (s.sid to
+                                        "Couldn't read this session from the watch. " +
+                                        "Make sure it's connected, then try again.")
                                 }
+                                loadingSids = loadingSids - s.sid
                             }
                         },
                         onViewNight = { night ->
@@ -292,6 +307,8 @@ private fun SessionCard(
     session: SleepSession,
     body: ByteArray?,
     estimateRem: Boolean,
+    loading: Boolean,
+    loadError: String?,
     onFetch: () -> Unit,
     onViewNight: (SleepNight) -> Unit,
 ) {
@@ -324,15 +341,30 @@ private fun SessionCard(
                     )
                 }
                 if (!hasBody) {
-                    Button(onClick = onFetch) { Text("Load") }
+                    if (loading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Button(onClick = onFetch) { Text("Load") }
+                    }
                 }
+            }
+            if (!hasBody && loadError != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    loadError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
             if (hasBody) {
                 if (nights.isEmpty()) {
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        "No recognisable per-night data (likely an empty / heartbeat-only " +
-                            "session).",
+                        "No sleep recorded in this session (times the watch wasn't " +
+                            "worn, e.g. charging, are left out).",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 } else {

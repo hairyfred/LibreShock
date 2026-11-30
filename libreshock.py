@@ -402,51 +402,55 @@ class SleepSession:
     body: bytes            # raw bytes from the watch (~3-4KB typically)
 
 
-# The watch stores sleep data in TWO formats:
+# ---- Sleep session body format (decoded Nov 30 2026) ----
 #
-# 1) Older "summary" format (sessions covering past nights). Each tracked
-#    night appears as a `0x21 <len:1> 0000 <bedtime:u32-LE> <activity-bytes>`
-#    wrapper at the top level of the session body. Each activity byte
-#    represents one 5-minute window's motion intensity (0..255). Length of
-#    the activity byte array equals the night's tracked duration / 5 min.
-#    The vendor app thresholds these to produce Awake / Sleep / Deep, then
-#    runs a proprietary classifier to split Sleep into Light vs REM.
+# A session body is a flat stream of records, every one shaped:
 #
-# 2) Current-night "rich" format (the actively recording session). Per-
-#    segment `0x10 0x03 <dur:u16-LE> <stage:1>` events, recursively wrapped.
-#    Watch's classifier emits these stage codes:
-#      0x11 → Sleep (combined Light+REM — watch doesn't differentiate)
-#      0x13 → rare transient (treated as Sleep)
-#      0x21 → Deep
-#      0x41 → Awake
-#      0x51 → rare transient (treated as Awake)
+#     <type:1> <n:1> <u16-LE> <n bytes of data>
 #
-# Both formats yield clean Awake / Sleep / Deep totals. The Light/REM split
-# is a phone-side ESTIMATE — we don't have the vendor's proprietary algorithm,
-# so anything we produce is approximate. Set `estimate_rem_split=True` to
-# enable; results are marked `approximate_split=True` so the UI can show
-# them with a "≈" qualifier.
-SLEEP_STAGE_DEEP = 0x21
-SLEEP_STAGE_AWAKE_CODES = {0x41, 0x51}
-SLEEP_STAGE_SLEEP_CODES = {0x11, 0x13}
-
-# Activity-byte thresholds for the older summary format (each byte = 5 min).
-# Derived from grid search vs ground-truth screenshots for two nights
-# (May 14/15 2026). The fit isn't byte-exact — the vendor almost certainly
-# applies per-night calibration we don't replicate — so 3-stage totals are
-# ±25% of vendor output on the worst-case night. Honest approximation.
-SLEEP_ACTIVITY_DEEP_MAX = 2          # activity < 2 → Deep
-SLEEP_ACTIVITY_AWAKE_MIN = 60        # activity >= 60 → Awake
-# Of the Sleep band, the lowest-activity 40% becomes REM under the split.
-SLEEP_REM_FRACTION_OF_SLEEP = 0.40
-SLEEP_WINDOW_SECONDS = 300           # each activity byte = 5 min
+# (Earlier decoders read `<type> <len> <len bytes>`, which loses step after
+# the first record.) Record types seen:
+#   0x01 n=5   clock anchor: data = <unix time u32> <1 byte>
+#   0x20 n=2   30-minute tick (the record stream's clock), plus a u16 value
+#   0x22 n=3   companion to each 0x20 tick (activity summary)
+#   0x21 n>=8  SLEEP PERIOD: data = <start:u32 unix> <duration s:u16>
+#              <2 bytes ?> <one activity byte per ~5 min>
+#   0x11 n=5   stimulus events (alarm zaps/vibes); u16 = seconds since the
+#              previous event, not a duration
+#   0x10 n=3   live stage-change events <stage> <seq> <00>; u16 is an offset,
+#              not a duration. Not needed: each finished sleep period gets a
+#              0x21 summary
+#   0x02-0x05  small status records
+#
+# Each 0x21 record is a complete sleep period. Its duration matches the
+# vendor app's "total sleep" exactly (checked: May 14 7h50m, May 15 7h06m).
+#
+# Stages are classified per 15-minute epoch (3 activity bytes summed), the
+# granularity the vendor app reports in:
+#   sum < 10        Deep   (matches vendor exactly on both reference nights)
+#   sum >= 200      Awake  (matches vendor exactly on both reference nights)
+#   70 <= sum < 200 REM    (approximate: vendor +-1 epoch; the vendor's REM
+#                          also depends on factors we can't see)
+#   otherwise       Light
+# The watch itself only knows activity, so Light/REM stays opt-in
+# (estimate_rem_split) and is flagged approximate.
+#
+# Watch not worn: off the wrist the activity bytes are exact zeros for hours.
+# Real nights have <= 26% zero bytes; off-wrist periods >= 50%. Records with
+# at least half zero bytes are skipped (they used to show up as 13-hour
+# "deep sleep" nights while the watch charged).
+SLEEP_EPOCH_BYTES = 3                # 3 x ~5 min = one 15-minute epoch
+SLEEP_EPOCH_DEEP_MAX = 10            # epoch activity sum < 10 -> Deep
+SLEEP_EPOCH_AWAKE_MIN = 200          # >= 200 -> Awake
+SLEEP_EPOCH_REM_MIN = 70             # 70..199 -> REM (when split is on)
+SLEEP_NOT_WORN_ZERO_FRACTION = 0.5   # >= half zero bytes -> watch not worn
 
 
 @dataclass
 class SleepNight:
-    """One tracked night extracted from a session body."""
+    """One sleep period (a 0x21 record)."""
     bedtime: int                      # Unix epoch seconds (UTC)
-    wake_time: int                    # bedtime + tracked duration
+    wake_time: int                    # bedtime + duration
     awake_seconds: int
     sleep_seconds: int                # combined Light+REM (always set)
     deep_seconds: int
@@ -465,12 +469,12 @@ class SleepNight:
 
 @dataclass
 class SleepSessionData:
-    """Decoded sleep-session timeline. Backwards-compat wrapper around
-    [SleepNight]: a session may contain 0 or more nights."""
+    """Decoded sleep periods from one session body."""
     sid: int
     session_timestamp: int
     nights: List["SleepNight"]
-    raw_segments: int                 # diagnostic: how many leaf events were found
+    raw_segments: int                 # diagnostic: number of records parsed
+    skipped_not_worn: int = 0         # sleep records skipped as "watch not worn"
 
     @property
     def bedtime(self) -> Optional[int]:
@@ -497,51 +501,62 @@ class SleepSessionData:
         return sum(n.total_classified_seconds for n in self.nights)
 
 
-def _split_sleep_into_light_rem(activities: List[int]) -> tuple:
-    """Given the activity values of all Sleep-band 5-min windows, return
-    (rem_seconds, light_seconds) using the lowest-activity 40% as REM.
-
-    This is a phone-side ESTIMATE — the vendor uses a proprietary algorithm.
-    """
-    if not activities:
-        return 0, 0
-    n = len(activities)
-    n_rem = max(0, int(round(n * SLEEP_REM_FRACTION_OF_SLEEP)))
-    rem_seconds = n_rem * SLEEP_WINDOW_SECONDS
-    light_seconds = (n - n_rem) * SLEEP_WINDOW_SECONDS
-    return rem_seconds, light_seconds
+def iter_sleep_records(body: bytes):
+    """Yield (type, u16, data) for each `<type><n><u16><n bytes>` record."""
+    p = 0
+    while p + 4 <= len(body):
+        t, n = body[p], body[p + 1]
+        if p + 4 + n > len(body):
+            break
+        yield t, struct.unpack_from('<H', body, p + 2)[0], body[p + 4:p + 4 + n]
+        p += 4 + n
 
 
-def _decode_activity_night(bedtime: int, activity_bytes: bytes,
-                           estimate_rem_split: bool) -> SleepNight:
-    """Classify activity bytes (one per 5-min window) into Awake/Sleep/Deep."""
-    awake_activities: List[int] = []
-    sleep_activities: List[int] = []
-    deep_activities: List[int] = []
-    for v in activity_bytes:
-        if v < SLEEP_ACTIVITY_DEEP_MAX:
-            deep_activities.append(v)
-        elif v >= SLEEP_ACTIVITY_AWAKE_MIN:
-            awake_activities.append(v)
+def sleep_period_not_worn(activity: bytes) -> bool:
+    """True if the activity bytes look like the watch was off the wrist."""
+    if not activity:
+        return True
+    zeros = sum(1 for v in activity if v == 0)
+    return zeros / len(activity) >= SLEEP_NOT_WORN_ZERO_FRACTION
+
+
+def classify_sleep_epochs(activity: bytes) -> List[str]:
+    """Stage per 15-minute epoch: 'awake', 'rem', 'light' or 'deep'.
+    A trailing partial epoch is scaled up to a full epoch's worth."""
+    stages = []
+    for i in range(0, len(activity), SLEEP_EPOCH_BYTES):
+        chunk = activity[i:i + SLEEP_EPOCH_BYTES]
+        total = sum(chunk) * SLEEP_EPOCH_BYTES / len(chunk)
+        if total < SLEEP_EPOCH_DEEP_MAX:
+            stages.append('deep')
+        elif total >= SLEEP_EPOCH_AWAKE_MIN:
+            stages.append('awake')
+        elif total >= SLEEP_EPOCH_REM_MIN:
+            stages.append('rem')
         else:
-            sleep_activities.append(v)
+            stages.append('light')
+    return stages
 
-    awake_s = len(awake_activities) * SLEEP_WINDOW_SECONDS
-    sleep_s = len(sleep_activities) * SLEEP_WINDOW_SECONDS
-    deep_s = len(deep_activities) * SLEEP_WINDOW_SECONDS
 
-    wake_time = bedtime + len(activity_bytes) * SLEEP_WINDOW_SECONDS
+def decode_sleep_period(start: int, duration: int, activity: bytes,
+                        estimate_rem_split: bool = False) -> SleepNight:
+    """Turn one 0x21 sleep record into stage totals that add up to its
+    duration exactly."""
+    secs_per_byte = duration / len(activity) if activity else 0
+    totals = {'awake': 0.0, 'rem': 0.0, 'light': 0.0, 'deep': 0.0}
+    for i, stage in enumerate(classify_sleep_epochs(activity)):
+        n = len(activity[i * SLEEP_EPOCH_BYTES:(i + 1) * SLEEP_EPOCH_BYTES])
+        totals[stage] += n * secs_per_byte
     night = SleepNight(
-        bedtime=bedtime,
-        wake_time=wake_time,
-        awake_seconds=awake_s,
-        sleep_seconds=sleep_s,
-        deep_seconds=deep_s,
+        bedtime=start,
+        wake_time=start + duration,
+        awake_seconds=round(totals['awake']),
+        sleep_seconds=round(totals['rem'] + totals['light']),
+        deep_seconds=round(totals['deep']),
     )
     if estimate_rem_split:
-        rem_s, light_s = _split_sleep_into_light_rem(sleep_activities)
-        night.rem_seconds = rem_s
-        night.light_seconds = light_s
+        night.rem_seconds = round(totals['rem'])
+        night.light_seconds = night.sleep_seconds - night.rem_seconds
         night.approximate_split = True
     return night
 
@@ -549,124 +564,32 @@ def _decode_activity_night(bedtime: int, activity_bytes: bytes,
 def parse_sleep_session_body(body: bytes, sid: int, session_ts: int,
                              estimate_rem_split: bool = False
                              ) -> SleepSessionData:
-    """Best-effort decode of a single session's body.
+    """Decode a session body into its sleep periods (0x21 records).
 
-    Walks two formats:
-    - Top-level `0x21 <len> 0000 <bedtime-u32> <activity-bytes>` records
-      (older summary format — one record per tracked night).
-    - Recursive `0x10 0x03 <dur> <stage>` leaf events (current-night
-      rich format).
-
-    Yields a list of `SleepNight`s. Set `estimate_rem_split=True` to enable
-    the approximate Light/REM split (off by default — the vendor's exact
-    algorithm is not public).
+    Periods where the watch wasn't worn are skipped and counted in
+    `skipped_not_worn`. Set `estimate_rem_split=True` for the approximate
+    Light/REM split (off by default).
     """
     nights: List[SleepNight] = []
-    consumed = [False] * len(body)
-    window = 14 * 86400
-    lo = session_ts - window
-    hi = session_ts + window
-
-    # Pass 1: summary-format `0x21` wrappers with an embedded bedtime u32.
-    pos = 0
-    while pos + 2 <= len(body):
-        op = body[pos]
-        ln = body[pos + 1]
-        end = pos + 2 + ln
-        if end > len(body):
-            break
-        # 0x21 / len >= 10 with payload[2:6] = bedtime u32 near session_ts.
-        if op == 0x21 and ln >= 10:
-            payload = body[pos + 2:end]
-            v = struct.unpack('<I', payload[2:6])[0]
-            if lo <= v <= hi:
-                activity_bytes = payload[6:]
-                if activity_bytes:
-                    nights.append(_decode_activity_night(
-                        v, activity_bytes, estimate_rem_split))
-                    for i in range(pos, end):
-                        consumed[i] = True
-        pos = end
-
-    # Pass 2: rich-format 0x10/3 segments anywhere not already consumed by
-    # summary records. Build one synthetic night for the segment data.
-    awake = sleep = deep = 0
-    sleep_segments: List[int] = []     # durations, for chronological split
-    awake_segments: List[int] = []
-    deep_segments: List[int] = []
-    seg_count = 0
-
-    def walk(buf: bytes, start: int, end: int) -> None:
-        nonlocal awake, sleep, deep, seg_count
-        p = start
-        while p + 2 <= end:
-            o = buf[p]
-            l = buf[p + 1] if p + 1 < end else 0
-            if p + 2 + l > end:
-                break
-            if any(consumed[p:p + 2 + l]):
-                p += 2 + l
-                continue
-            if o == 0x10 and l == 3:
-                dur = buf[p + 2] | (buf[p + 3] << 8)
-                stage = buf[p + 4]
-                if stage == SLEEP_STAGE_DEEP:
-                    deep += dur
-                    deep_segments.append(dur)
-                elif stage in SLEEP_STAGE_AWAKE_CODES:
-                    awake += dur
-                    awake_segments.append(dur)
-                elif stage in SLEEP_STAGE_SLEEP_CODES:
-                    sleep += dur
-                    sleep_segments.append(dur)
-                seg_count += 1
-            elif l >= 5:
-                walk(buf, p + 2, p + 2 + l)
-            p += 2 + l
-
-    walk(body, 0, len(body))
-
-    if seg_count and (awake + sleep + deep) > 0:
-        # Find bedtime/wake in this body's u32 timestamps.
-        timestamps = []
-        for i in range(len(body) - 4):
-            val = body[i] | (body[i+1] << 8) | (body[i+2] << 16) | (body[i+3] << 24)
-            if lo <= val <= hi:
-                timestamps.append(val)
-        bedtime = wake = 0
-        non_session = sorted(t for t in timestamps if t != session_ts)
-        for i, t1 in enumerate(non_session):
-            for t2 in non_session[i+1:]:
-                delta = t2 - t1
-                if 3.5 * 3600 <= delta <= 14 * 3600:
-                    bedtime, wake = t1, t2
-                    break
-            if bedtime:
-                break
-        if bedtime == 0:
-            bedtime = session_ts
-            wake = session_ts + awake + sleep + deep
-        night = SleepNight(
-            bedtime=bedtime,
-            wake_time=wake,
-            awake_seconds=awake,
-            sleep_seconds=sleep,
-            deep_seconds=deep,
-        )
-        if estimate_rem_split and sleep > 0:
-            # Chronological split: REM is typically more concentrated in the
-            # second half of sleep. Allocate the last 40% of Sleep time to REM.
-            total_rem = int(round(sleep * SLEEP_REM_FRACTION_OF_SLEEP))
-            night.rem_seconds = total_rem
-            night.light_seconds = sleep - total_rem
-            night.approximate_split = True
-        nights.append(night)
-
+    skipped = 0
+    count = 0
+    for t, _, data in iter_sleep_records(body):
+        count += 1
+        if t != 0x21 or len(data) < 9:
+            continue
+        start = struct.unpack_from('<I', data, 0)[0]
+        duration = struct.unpack_from('<H', data, 4)[0]
+        activity = data[8:]
+        if sleep_period_not_worn(activity):
+            skipped += 1
+            continue
+        nights.append(decode_sleep_period(start, duration, activity, estimate_rem_split))
     return SleepSessionData(
         sid=sid,
         session_timestamp=session_ts,
         nights=sorted(nights, key=lambda n: n.bedtime),
-        raw_segments=seg_count,
+        raw_segments=count,
+        skipped_not_worn=skipped,
     )
 
 
@@ -2190,8 +2113,10 @@ async def main():
                                 estimate_rem_split=args.estimate_rem,
                             )
                             if not decoded.nights:
-                                print("        (no recognisable per-night data — "
-                                      "likely an empty / heartbeat-only session)")
+                                print("        (no sleep recorded in this session)")
+                            if decoded.skipped_not_worn:
+                                print(f"        ({decoded.skipped_not_worn} period(s) skipped: "
+                                      f"watch not worn, e.g. charging)")
                             for night in decoded.nights:
                                 bt = datetime.fromtimestamp(
                                     night.bedtime, tz=timezone.utc).astimezone()
@@ -2215,8 +2140,8 @@ async def main():
                     if not args.decode:
                         print("Pass --decode to extract per-night Awake/Sleep/Deep totals; "
                               "add --estimate-rem for an approximate Light/REM split. "
-                              "The watch only stores 3 stages — the vendor app applies its "
-                              "own classifier to derive Light/REM, which we approximate.")
+                              "The watch only stores motion per 5 minutes; Light/REM is an "
+                              "estimate (the vendor app works it out on its servers).")
             elif args.dump_session is not None:
                 # Fetch one specific session and write raw bytes to a file.
                 sid = args.dump_session
