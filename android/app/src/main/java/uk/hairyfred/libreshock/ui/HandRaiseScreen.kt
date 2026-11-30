@@ -131,10 +131,9 @@ fun HandRaiseScreen(
                         "Zap intensity — ${c.intensity}%",
                         style = MaterialTheme.typography.titleSmall,
                     )
-                    Slider(
+                    IntensitySlider(
                         value = c.intensity.toFloat(),
                         onValueChange = { config = c.copy(intensity = it.toInt()) },
-                        valueRange = 0f..100f,
                     )
                 }
 

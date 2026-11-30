@@ -74,6 +74,10 @@ python libreshock.py alarm --add 8:00 --days weekdays
 python libreshock.py alarm --disable 2
 python libreshock.py alarm --enable 2
 
+# Copy alarm 1 into a series: if it's at 06:45, this adds 06:50, 06:55
+# and 07:00 right after it, with the same settings
+python libreshock.py alarm --duplicate 1 --copies 3 --spacing 5
+
 # Sanity-check: re-read alarms and flag any internal-consistency bugs
 # (e.g. a disabled alarm whose TM-byte-3 armed bit was left set, which
 # would cause the watch to fire it anyway). Mirrors the Android app's
@@ -90,6 +94,20 @@ In particular, `--add` will never overwrite your alarms from a failed or
 partial read. Press a button on the watch to wake it and run the command
 again.
 
+If reads keep failing, a save was probably cut off partway: the watch then
+ignores alarm reads until one complete save goes through. `alarm --restore`
+fixes it by re-sending your last saved alarms (saves also retry
+automatically if anything goes wrong mid-save).
+
+Local backup: every successful save (and the first read of a watch) is
+kept in `~/.config/libreshock/alarms-<mac>.json`. If another app replaces
+the watch's alarms, `alarm --list` prints a note, and `alarm --restore`
+puts them back:
+
+```
+python libreshock.py alarm --restore    # re-send the last alarms LibreShock saved
+```
+
 Alarm flags:
 
 - `-t, --time HH:MM` — alarm time, 24-hour
@@ -97,6 +115,14 @@ Alarm flags:
 - `--enable N`, `--disable N` — flip the "alarm on" flag for the alarm at
   1-based index N (see `--list` for indexes). Keeps the alarm in the list;
   only stops/starts it firing
+- `--restore` — re-send the last alarm list LibreShock saved to this watch
+  (from the local backup). Doesn't read first, so it also un-sticks a watch
+  that stopped answering after an interrupted save
+- `--duplicate N` — copy the alarm at 1-based index N into a series of
+  later alarms with the same settings. `--copies C` sets how many (1-10,
+  default 1) and `--spacing M` the minutes between each (default 5). If a
+  copy crosses midnight, a repeating alarm's days move forward one day
+  (a Monday 23:55 copy at 00:05 fires on Tuesday)
 - `-d, --days …` — repeat days. Accepts `daily`, `weekdays`, `weekends`,
   `none` (one-shot), or a comma list like `mon,wed,fri`
 - `--vibe N|off`, `--beep N|off`, `--zap N|off` — per-stim intensity (0-100)

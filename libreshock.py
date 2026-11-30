@@ -7,8 +7,12 @@ https://github.com/XD/LibreShock
 """
 
 import asyncio
+import datetime
+import json
+import os
 import argparse
 import struct
+import copy
 from dataclasses import dataclass, field
 from typing import Optional, List
 from bleak import BleakScanner, BleakClient
@@ -805,6 +809,12 @@ ALARM_QUERY_FIRST_CHUNK_S = 3.0   # wait for the reply to start
 ALARM_QUERY_CHUNK_GAP_S = 1.0     # max gap between notification chunks
 
 
+# A failed save is retried from the start this many times (see set_alarms).
+ALARM_SAVE_ATTEMPTS = 3
+# DATA-char notifications the watch sends for a successful save.
+ALARM_SAVE_OK = (b'\x00\x00\x00\x00', b'\x04\x00\x00\x00')
+
+
 class AlarmReadError(RuntimeError):
     """The watch didn't return a complete alarm list."""
 
@@ -1503,6 +1513,13 @@ class ShockDevice:
         """
         Set one or more alarms on the device. Pass empty list to clear all alarms.
 
+        A save that's cut off partway (Bluetooth error, dropped connection)
+        leaves the watch stuck: it ignores every alarm read until one
+        complete save goes through (reproduced on hardware Nov 30 2026). So
+        each attempt runs the whole enter-write / data / exit-write sequence,
+        and a failed attempt is retried from the start (reconnecting if the
+        link dropped) up to ALARM_SAVE_ATTEMPTS times.
+
         Args:
             alarms: List of AlarmConfig objects (empty list clears alarms)
             profile: Profile name (default: "Single 1")
@@ -1510,60 +1527,64 @@ class ShockDevice:
         Returns:
             True if successful, False otherwise
         """
-        # Build the alarm packet (empty list = clear alarms)
         packet = _build_alarm_packet(alarms, profile)
+        last_error = "no response"
+        for attempt in range(1, ALARM_SAVE_ATTEMPTS + 1):
+            try:
+                if not (self.client and self.client.is_connected):
+                    await self.connect()
+                response = await self._write_alarm_packet(packet, profile)
+            except Exception as e:  # BLE error or disconnect mid-save
+                last_error = f"{type(e).__name__}: {e}"
+                response = None
+            if response in ALARM_SAVE_OK:
+                save_alarm_backup(self.address, alarms)
+                for i, cfg in enumerate(alarms, start=1):
+                    days = ','.join(cfg.weekday_names()) if cfg.weekdays != Weekday.EVERYDAY else "Daily"
+                    actions = []
+                    if cfg.vibration.enabled:
+                        actions.append(f"vibe:{cfg.vibration.intensity}%")
+                    if cfg.beep.enabled:
+                        actions.append(f"beep:{cfg.beep.intensity}%")
+                    if cfg.zap.enabled:
+                        actions.append(f"zap:{cfg.zap.intensity}%")
+                    print(f"Alarm {i}: {cfg.hour:02d}:{cfg.minute:02d} [{days}] - {', '.join(actions)}")
+                return True
+            if response is not None:
+                last_error = response.hex()
+            print(f"Alarm save attempt {attempt}/{ALARM_SAVE_ATTEMPTS} failed: {last_error}")
+            await asyncio.sleep(1.0)
+        print(f"Failed to set alarms: {last_error}")
+        return False
 
-        # Set up notification handler to capture response
+    async def _write_alarm_packet(self, packet: bytes, profile: bytes) -> Optional[bytes]:
+        """One complete save sequence. Returns the watch's last DATA
+        notification (the save result) or None if it sent none."""
         response = []
 
         def on_notify(sender, data):
-            response.append(data)
+            response.append(bytes(data))
 
         await self.client.start_notify(CHAR_DATA, on_notify)
         await asyncio.sleep(0.2)
-
         try:
             # Enter write mode
-            cmd = bytes([0x01, 0x00]) + profile
-            await self.client.write_gatt_char(CHAR_CTRL, cmd, response=True)
+            await self.client.write_gatt_char(CHAR_CTRL, bytes([0x01, 0x00]) + profile, response=True)
             await asyncio.sleep(0.2)
-
             # Send packet in 20-byte chunks
             for i in range(0, len(packet), 20):
-                chunk = packet[i:i+20]
-                await self.client.write_gatt_char(CHAR_DATA, chunk, response=True)
+                await self.client.write_gatt_char(CHAR_DATA, packet[i:i + 20], response=True)
                 await asyncio.sleep(0.05)
-
             # Finalize with empty write
             await self.client.write_gatt_char(CHAR_DATA, b'', response=True)
             await asyncio.sleep(0.2)
-
             # Exit write mode
-            cmd = bytes([0x00, 0x00]) + profile
-            await self.client.write_gatt_char(CHAR_CTRL, cmd, response=True)
+            await self.client.write_gatt_char(CHAR_CTRL, bytes([0x00, 0x00]) + profile, response=True)
             await asyncio.sleep(0.3)
-
         finally:
-            await self.client.stop_notify(CHAR_DATA)
-
-        # Check response - 0x00000000 and 0x04000000 are both success
-        success_responses = [b'\x00\x00\x00\x00', b'\x04\x00\x00\x00']
-        if response and response[-1] in success_responses:
-            for i, cfg in enumerate(alarms, start=1):
-                days = ','.join(cfg.weekday_names()) if cfg.weekdays != Weekday.EVERYDAY else "Daily"
-                actions = []
-                if cfg.vibration.enabled:
-                    actions.append(f"vibe:{cfg.vibration.intensity}%")
-                if cfg.beep.enabled:
-                    actions.append(f"beep:{cfg.beep.intensity}%")
-                if cfg.zap.enabled:
-                    actions.append(f"zap:{cfg.zap.intensity}%")
-                print(f"Alarm {i}: {cfg.hour:02d}:{cfg.minute:02d} [{days}] - {', '.join(actions)}")
-            return True
-        else:
-            error_code = response[-1].hex() if response else "no response"
-            print(f"Failed to set alarms: {error_code}")
-            return False
+            if self.client.is_connected:
+                await self.client.stop_notify(CHAR_DATA)
+        return response[-1] if response else None
 
     async def set_alarm(self, hour: int, minute: int = 0, **kwargs) -> bool:
         """
@@ -1641,7 +1662,10 @@ class ShockDevice:
             AlarmReadError if the watch didn't answer (see _query_alarms_raw).
         """
         raw = await self._query_alarms_raw(profile)
-        return [d.config for d in parse_alarm_diagnostics(raw)]
+        alarms = [d.config for d in parse_alarm_diagnostics(raw)]
+        if load_alarm_backup(self.address) is None:
+            save_alarm_backup(self.address, alarms)  # first read of this watch
+        return alarms
 
     async def validate_alarms(self) -> List['AlarmDiagnostic']:
         """Re-read alarms from the watch and return raw diagnostic info per
@@ -1652,6 +1676,79 @@ class ShockDevice:
 
         Raises AlarmReadError if the watch didn't answer."""
         return parse_alarm_diagnostics(await self._query_alarms_raw())
+
+
+# ---- Local alarm backup ----
+# The last alarm list LibreShock saved to (or first read from) each watch.
+# Lets the CLI notice when another app replaced the alarms, and re-send them
+# when an interrupted save has left the watch ignoring reads
+# (`alarm --restore`). Mirrors the Android app's AlarmBackup.
+ALARM_BACKUP_DIR = os.path.join(
+    os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'libreshock')
+
+
+def _alarm_backup_path(address: Optional[str]) -> str:
+    key = (address or 'default').replace(':', '').replace('-', '').lower()
+    return os.path.join(ALARM_BACKUP_DIR, f'alarms-{key}.json')
+
+
+def load_alarm_backup(address: Optional[str]) -> Optional[List[AlarmConfig]]:
+    """The backed-up alarm list for this watch, or None if there isn't one."""
+    try:
+        with open(_alarm_backup_path(address)) as f:
+            packet = bytes.fromhex(json.load(f)['packet'])
+    except (OSError, ValueError, KeyError):
+        return None
+    return [d.config for d in parse_alarm_diagnostics(packet)]
+
+
+def save_alarm_backup(address: Optional[str], alarms: List[AlarmConfig]) -> None:
+    try:
+        os.makedirs(ALARM_BACKUP_DIR, exist_ok=True)
+        with open(_alarm_backup_path(address), 'w') as f:
+            json.dump({'saved': datetime.datetime.now().isoformat(timespec='seconds'),
+                       'packet': _build_alarm_packet(alarms).hex()}, f)
+    except OSError as e:
+        print(f"(couldn't save local alarm backup: {e})")
+
+
+def alarm_lists_match(a: List[AlarmConfig], b: List[AlarmConfig]) -> bool:
+    """True if both lists encode to the same packet. Compares the settings
+    LibreShock writes; the armed bit the watch clears when a one-shot fires
+    isn't part of AlarmConfig, so a fired alarm doesn't count as a change."""
+    return _build_alarm_packet(a) == _build_alarm_packet(b)
+
+
+MAX_SERIES_COPIES = 10
+
+
+def duplicate_alarm_series(alarm: AlarmConfig, copies: int,
+                           minutes_apart: int) -> List[AlarmConfig]:
+    """Return ``copies`` copies of ``alarm`` spaced ``minutes_apart`` after it.
+
+    E.g. a 06:45 alarm with copies=3, minutes_apart=5 gives 06:50, 06:55
+    and 07:00. Everything except the time is copied. If a copy lands past
+    midnight, a repeating alarm's day mask moves forward a day, so a
+    Mon 23:55 alarm copied to 00:05 fires early Tuesday. One-shot alarms
+    (mask 0) stay one-shot.
+    """
+    if not 1 <= copies <= MAX_SERIES_COPIES:
+        raise ValueError(f"copies must be 1-{MAX_SERIES_COPIES}")
+    if not 1 <= minutes_apart <= 720:
+        raise ValueError("minutes apart must be 1-720")
+    out = []
+    start = alarm.hour * 60 + alarm.minute
+    for i in range(1, copies + 1):
+        total = start + i * minutes_apart
+        days_on = (total // 1440) % 7
+        mask = alarm.weekdays & 0x7F
+        if days_on and mask:
+            mask = ((mask << days_on) | (mask >> (7 - days_on))) & 0x7F
+        c = copy.deepcopy(alarm)
+        c.hour, c.minute = (total % 1440) // 60, total % 60
+        c.weekdays = mask
+        out.append(c)
+    return out
 
 
 def _parse_weekdays(days_str: str) -> int:
@@ -1892,6 +1989,21 @@ async def _print_debug_report(device: "ShockDevice", censor: bool = False) -> No
                     dline += f"  read_error={e}"
                 print(dline)
     print()
+    # The watch's general event log (query 0x82). Includes copies of recent
+    # alarm-table writes, so it helps diagnose (and recover from) an alarm
+    # list being overwritten. Mirrors the Android debug report.
+    print("## Event log (query 0x82)")
+    try:
+        log = await device.read_sleep_index(query_type=0x82, session_id=0)
+    except Exception:
+        log = None
+    if not log:
+        print("  (no reply)")
+    else:
+        print(f"  {len(log)} bytes")
+        for k in range(0, len(log), 32):
+            print("  " + log[k:k + 32].hex())
+    print()
     print("# end of report")
 
 
@@ -1926,12 +2038,24 @@ async def main():
                              "still fire). Reports any inconsistencies found.")
     parser.add_argument("-l", "--list", action="store_true",
                         help="List current alarms")
+    parser.add_argument("--restore", action="store_true",
+                        help="With 'alarm': re-send the last alarm list LibreShock saved to "
+                             "this watch. Use it if another app replaced your alarms, or if "
+                             "alarm reads keep failing (an interrupted save leaves the watch "
+                             "ignoring reads until a full save goes through)")
     parser.add_argument("--clear", action="store_true",
                         help="Clear all alarms")
     parser.add_argument("--enable", type=int, metavar="INDEX",
                         help="Enable the alarm at the given 1-based index (see --list)")
     parser.add_argument("--disable", type=int, metavar="INDEX",
                         help="Disable the alarm at the given 1-based index (see --list)")
+    parser.add_argument("--duplicate", type=int, metavar="INDEX",
+                        help="Copy the alarm at the given 1-based index (see --list) "
+                             "into a series of later alarms; use with --copies/--spacing")
+    parser.add_argument("--copies", type=int, default=1,
+                        help=f"With --duplicate: number of copies, 1-{MAX_SERIES_COPIES} (default: 1)")
+    parser.add_argument("--spacing", type=int, default=5, metavar="MINUTES",
+                        help="With --duplicate: minutes between each copy (default: 5)")
     parser.add_argument("-n", "--name", type=str, default="alarm",
                         help="Alarm name (default: alarm)")
     parser.add_argument("-d", "--days", type=str, default="daily",
@@ -2211,6 +2335,23 @@ async def main():
                         _print_alarm(i, cfg)
                 else:
                     print("No alarms set")
+                backup = load_alarm_backup(device.address)
+                if backup is not None and not alarm_lists_match(alarms, backup):
+                    times = ", ".join(f"{c.hour:02d}:{c.minute:02d}" for c in backup) or "none"
+                    print(f"\nNote: these differ from the {len(backup)} alarm(s) LibreShock last "
+                          f"saved to this watch ({times}). Another app may have replaced them.\n"
+                          f"Run `python libreshock.py alarm --restore` to put them back.")
+
+            elif args.restore:
+                # Doesn't read first, so it also works when an interrupted
+                # save has left the watch ignoring reads.
+                backup = load_alarm_backup(device.address)
+                if backup is None:
+                    print("No local alarm backup for this watch yet.")
+                else:
+                    print(f"Restoring {len(backup)} alarm(s) from the local backup...")
+                    ok = await device.set_alarms(backup)
+                    print("Restored." if ok else "Failed to write alarms.")
 
             elif args.clear:
                 # Clear by sending empty alarm packet
@@ -2218,6 +2359,26 @@ async def main():
                 print("Alarms cleared.")
                 print("Note: the vendor app may still show these alarms "
                       "cached locally — they're no longer on the watch.")
+
+            elif args.duplicate is not None:
+                existing = await device.list_alarms()
+                idx = args.duplicate
+                if not existing:
+                    print("No alarms set")
+                elif idx < 1 or idx > len(existing):
+                    print(f"Index {idx} out of range; have {len(existing)} alarm(s). Use --list.")
+                else:
+                    try:
+                        series = duplicate_alarm_series(existing[idx - 1], args.copies, args.spacing)
+                    except ValueError as e:
+                        print(f"Error: {e}")
+                        return
+                    # Insert right after the original so the series stays together.
+                    new_list = existing[:idx] + series + existing[idx:]
+                    ok = await device.set_alarms(new_list)
+                    times = ", ".join(f"{c.hour:02d}:{c.minute:02d}" for c in series)
+                    print(f"Added {len(series)} copies of alarm {idx}: {times}"
+                          if ok else "Failed to write alarms")
 
             elif args.enable is not None or args.disable is not None:
                 idx = args.enable if args.enable is not None else args.disable
@@ -2337,6 +2498,10 @@ async def main():
                 print(f"  {name}: {val}")
     except AlarmReadError as e:
         print(f"Error: {e}")
+        if load_alarm_backup(device.address) is not None:
+            print("If this keeps happening, a save was probably interrupted, which leaves "
+                  "the watch ignoring reads. `python libreshock.py alarm --restore` re-sends "
+                  "your last saved alarms and fixes it.")
     finally:
         await device.disconnect()
 

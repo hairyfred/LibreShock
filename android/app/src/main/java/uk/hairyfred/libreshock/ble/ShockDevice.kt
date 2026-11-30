@@ -144,6 +144,7 @@ class ShockDevice(private val context: Context) {
         // sometimes ignores a 0x06 query (seen in vendor-app captures too),
         // so we re-send it rather than give up on the first silence.
         private const val ALARM_QUERY_ATTEMPTS = 3
+        private const val ALARM_SAVE_ATTEMPTS = 3
         private const val ALARM_QUERY_FIRST_CHUNK_MS = 3_000L
         private const val ALARM_QUERY_CHUNK_GAP_MS = 1_000L
     }
@@ -176,6 +177,14 @@ class ShockDevice(private val context: Context) {
     /** Battery percentage emitted whenever the watch sends a battery notification
      *  or [readBattery] succeeds. Replays the most recent value to new subscribers. */
     val batteryUpdates: SharedFlow<Int> = _batteryUpdates.asSharedFlow()
+
+    /** Called with (watch MAC, alarms) after every successful [setAlarms],
+     *  whichever screen or service saved them. The app uses it to keep its
+     *  local [AlarmBackup] current. */
+    var onAlarmsSaved: ((String, List<AlarmConfig>) -> Unit)? = null
+
+    /** MAC of the connected watch, or null. */
+    val connectedAddress: String? get() = gatt?.device?.address
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -419,6 +428,22 @@ class ShockDevice(private val context: Context) {
             }
         }
         sb.appendLine()
+
+        // The watch's general event log (query 0x82 on the events char).
+        // Includes copies of recent alarm-table writes, so it can help
+        // diagnose (and recover from) an alarm list being overwritten.
+        // Not censored: it holds alarm settings and timestamps, no IDs.
+        sb.appendLine("## Event log (query 0x82)")
+        val eventLog = try { readSleepIndex(queryType = 0x82, sessionId = 0) } catch (_: Exception) { null }
+        if (eventLog == null) {
+            sb.appendLine("  (no reply)")
+        } else {
+            sb.appendLine("  ${eventLog.size} bytes")
+            eventLog.toList().chunked(32).forEach { row ->
+                sb.appendLine("  " + row.joinToString("") { "%02x".format(it) })
+            }
+        }
+        sb.appendLine()
         sb.appendLine("# end of report")
         return sb.toString()
     }
@@ -516,7 +541,8 @@ class ShockDevice(private val context: Context) {
             }
         }
         if (result == null) readCont = null
-        DebugLog.d(TAG, "readChar($uuid): got ${result?.size ?: -1} bytes")
+        DebugLog.d(TAG, "readChar($uuid): got ${result?.size ?: -1} bytes" +
+            (result?.let { r -> ": " + r.joinToString("") { "%02x".format(it) } } ?: ""))
         result
     }
 
@@ -560,21 +586,41 @@ class ShockDevice(private val context: Context) {
 
     // ---- Alarm operations ----
 
-    /** Write a full set of alarms. Empty list clears all alarms on the device. */
+    /** Write a full set of alarms. Empty list clears all alarms on the device.
+     *
+     *  A save cut off partway leaves the watch stuck: it ignores every alarm
+     *  read until one complete save goes through (reproduced on hardware
+     *  Nov 30 2026). So each attempt runs the whole enter-write / data /
+     *  exit-write sequence, and a failed attempt is retried from the start
+     *  up to [ALARM_SAVE_ATTEMPTS] times. Mirrors libreshock.py's set_alarms. */
     suspend fun setAlarms(
         alarms: List<AlarmConfig>,
         profile: ByteArray = "Single 1".toByteArray(Charsets.UTF_8),
     ): Boolean = gattMutex.withLock {
-        drain(dataNotifs)
         val packet = buildAlarmPacket(alarms, profile)
+        for (attempt in 1..ALARM_SAVE_ATTEMPTS) {
+            if (gatt == null) return@withLock false
+            if (writeAlarmPacket(packet, profile)) {
+                DebugLog.d(TAG, "Alarm save attempt $attempt: OK, ${packet.size} bytes")
+                gatt?.device?.address?.let { mac -> onAlarmsSaved?.invoke(mac, alarms) }
+                return@withLock true
+            }
+            Log.w(TAG, "Alarm save attempt $attempt/$ALARM_SAVE_ATTEMPTS failed")
+            delay(1_000)
+        }
+        false
+    }
 
-        if (!writeChar(CHAR_CTRL, CtrlCommand.enterWriteMode(profile))) return@withLock false
+    /** One complete save sequence. Caller must hold gattMutex. */
+    private suspend fun writeAlarmPacket(packet: ByteArray, profile: ByteArray): Boolean {
+        drain(dataNotifs)
+        if (!writeChar(CHAR_CTRL, CtrlCommand.enterWriteMode(profile))) return false
         for (chunk in packet.chunkedBytes(MTU_PAYLOAD)) {
-            if (!writeChar(CHAR_DATA, chunk)) return@withLock false
+            if (!writeChar(CHAR_DATA, chunk)) return false
         }
         // Empty finalize write
-        if (!writeChar(CHAR_DATA, ByteArray(0))) return@withLock false
-        if (!writeChar(CHAR_CTRL, CtrlCommand.exitWriteMode(profile))) return@withLock false
+        if (!writeChar(CHAR_DATA, ByteArray(0))) return false
+        if (!writeChar(CHAR_CTRL, CtrlCommand.exitWriteMode(profile))) return false
 
         // Wait for device's success notification (00000000 or 04000000)
         val response = withTimeoutOrNull(2000) {
@@ -585,8 +631,7 @@ class ShockDevice(private val context: Context) {
             }
             last
         }
-        val success = response?.let { it.contentEquals(SUCCESS_RESP_A) || it.contentEquals(SUCCESS_RESP_B) }
-        success == true
+        return response?.let { it.contentEquals(SUCCESS_RESP_A) || it.contentEquals(SUCCESS_RESP_B) } == true
     }
 
     /** Read the alarms currently stored on the device.

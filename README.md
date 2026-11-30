@@ -20,13 +20,19 @@ Two interfaces:
 
 ## Features
 
-- Trigger vibrate / beep / zap (with adjustable intensity)
+- Trigger vibrate / beep / zap (intensity in 10% steps, like the vendor app)
 - Manage alarms: list, create, edit, enable/disable, delete, per-day repeats.
   *(Android only)* long-press to enter a multi-select mode — bulk
-  enable / disable / delete in a single watch write, plus a duplicate
-  action when exactly one alarm is selected (opens the editor prefilled).
+  enable / disable / delete in a single watch write.
   The app asks before discarding unsaved edits. Alarm reads are retried
   and checked so a flaky read can't wipe your alarms.
+- Keeps a local backup of your alarms and offers to restore them if
+  another app (like the vendor app) replaces them, or if the watch stops
+  answering after an interrupted save. CLI: `alarm --restore`.
+- Duplicate an alarm into a series with the same settings, e.g. copy a
+  06:45 alarm 3 times, 5 minutes apart, to get 06:50, 06:55 and 07:00.
+  Android: long-press the alarm → Duplicate. CLI:
+  `alarm --duplicate 1 --copies 3 --spacing 5`.
 - Set a wake-up guarantor on any alarm — Jumping Jacks (counted on the
   watch), [QR code scan](docs/images/libreshock-qr.png), or Puzzle unlock
   (memory grid or arithmetic equation, randomly picked; toggleable in
@@ -58,6 +64,9 @@ Two interfaces:
 - Read battery level
 - Read device info: name, manufacturer, model, serial, firmware / hardware
   revisions, on-device clock, timezone
+- *(Android only)* Main-screen battery and next alarm refresh whenever you
+  reopen the app or return to the main screen, plus a battery re-read
+  every 30s while it's open (adjustable in Settings)
 - *(Android only)* Battery history graph, live connection state and
   auto-reconnect, Bluetooth-off detection with one-tap re-enable, full
   alarm CRUD UI with Material 3 TimePicker, in-app alarm-fire dialog
@@ -116,7 +125,7 @@ If your watch doesn't work with LibreShock, please export a debug log and attach
 - **Android app**: Settings → **Export debug log**. Leave "Censor sensitive info" ticked unless you're comfortable sharing your MAC / serial publicly, then use the share sheet to send the `.txt` file to yourself and attach it to the issue.
 - **Python CLI**: `python libreshock.py debug --censor > debug.txt`, then drag-and-drop `debug.txt` onto the new GitHub issue.
 
-The log contains the full GATT tree, characteristic values, battery level and firmware/hardware revisions — enough for us to extend protocol support to your model.
+The log contains the full GATT tree, characteristic values, battery level, firmware/hardware revisions and the watch's internal event log — enough for us to extend protocol support to your model or diagnose alarm problems.
 
 ## Python CLI
 

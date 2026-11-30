@@ -83,6 +83,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
+import androidx.lifecycle.repeatOnLifecycle
 import uk.hairyfred.libreshock.ble.AlarmConfig
 import uk.hairyfred.libreshock.ble.BatteryHistory
 import uk.hairyfred.libreshock.ble.ConnectionState
@@ -147,8 +148,25 @@ fun AppRoot() {
     // Alarm-edit form differs from what it opened with → confirm on back.
     var alarmEditDirty by remember { mutableStateOf(false) }
     var showDiscardEditDialog by remember { mutableStateOf(false) }
+    // Local copy of the last alarm list saved to the watch (see AlarmBackup).
+    val alarmBackup = LocalContext.current.let { ctx -> remember { ctx.alarmBackup() } }
+    // (backup, what the watch has now) when the watch's alarms changed
+    // behind LibreShock's back, e.g. the vendor app replaced them.
+    var alarmsChangedPrompt by remember {
+        mutableStateOf<Pair<List<AlarmConfig>, List<AlarmConfig>>?>(null)
+    }
+    // Backup to re-send when the watch stops answering reads.
+    var watchStuckPrompt by remember { mutableStateOf<List<AlarmConfig>?>(null) }
+    // Don't re-ask about the same change / the same stuck episode.
+    var changePromptHandledFor by remember { mutableStateOf<List<AlarmConfig>?>(null) }
+    var stuckPromptShown by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("libreshock", Context.MODE_PRIVATE) }
+    // How often (seconds) to re-read the battery while the app stays open.
+    // Changed from Settings.
+    var statsRefreshSec by remember {
+        mutableStateOf(prefs.getInt(PREF_STATS_REFRESH_SEC, STATS_REFRESH_DEFAULT_SEC))
+    }
     // ShockDevice is owned by [LibreShockApp] so it can be shared with the
     // optional Remote API foreground service. While that service isn't
     // running, the device's lifecycle is effectively identical to before
@@ -184,8 +202,93 @@ fun AppRoot() {
             alarms = fresh
             nextAlarmLabel = nextEnabledAlarm(fresh)?.let { (_, fireAt) -> formatNextAlarm(fireAt) }
         }
+        val mac = device.connectedAddress ?: return
+        val backup = alarmBackup.load(mac)
+        if (fresh != null) {
+            stuckPromptShown = false
+            when {
+                backup == null -> alarmBackup.save(mac, fresh)  // first read of this watch
+                !uk.hairyfred.libreshock.ble.alarmListsMatch(backup, fresh) &&
+                    changePromptHandledFor?.let {
+                        uk.hairyfred.libreshock.ble.alarmListsMatch(it, fresh)
+                    } != true -> alarmsChangedPrompt = backup to fresh
+            }
+        } else if (backup != null && !stuckPromptShown &&
+            device.connectionState.value is ConnectionState.Connected
+        ) {
+            // Connected but no reply after retries: most likely an
+            // interrupted save. One complete save un-sticks the watch.
+            stuckPromptShown = true
+            watchStuckPrompt = backup
+        }
     }
+
     val rootScope = rememberCoroutineScope()
+
+    // Re-send [list] to the watch (restore / un-stick), then re-read.
+    fun restoreAlarms(list: List<AlarmConfig>) {
+        rootScope.launch {
+            alarms = list  // optimistic
+            val ok = try { device.setAlarms(list) } catch (_: Exception) { false }
+            snackbarHostState.showSnackbar(
+                if (ok) "Restored ${list.size} alarm" + (if (list.size == 1) "" else "s")
+                else "Couldn't write the alarms to the watch",
+            )
+            refreshAlarms()
+        }
+    }
+
+    // Keep the main-screen stats current:
+    // - every time the app comes back to the foreground, and every time the
+    //   user returns to the main screen from a menu, battery + alarm list
+    //   are re-read from the watch
+    // - while the app stays open, the battery is re-read every
+    //   [statsRefreshSec] seconds (the watch rarely sends battery
+    //   notifications on its own). The alarm list isn't polled: a read ties
+    //   up BLE for ~2 s and would delay instant actions like Zap
+    // - the "Next alarm" label is recomputed from the cached list every
+    //   minute so "Today" / "Tomorrow" roll over without a BLE read.
+    // Everything pauses in the background to save watch battery.
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    var lastStatsRefreshMs by remember { mutableStateOf(0L) }
+
+    // Full refresh (battery + alarms). Skipped if one just ran, e.g. the
+    // on-connect read, so opening the app doesn't read the watch twice.
+    suspend fun refreshStats() {
+        if (device.connectionState.value !is ConnectionState.Connected) return
+        if (System.currentTimeMillis() - lastStatsRefreshMs < 3_000L) return
+        lastStatsRefreshMs = System.currentTimeMillis()
+        try { device.readBattery() } catch (_: Exception) {}
+        refreshAlarms()
+    }
+
+    LaunchedEffect(device) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            refreshStats()  // app reopened
+            while (true) {
+                alarms?.let { list ->
+                    nextAlarmLabel = nextEnabledAlarm(list)?.let { (_, at) -> formatNextAlarm(at) }
+                }
+                delay(60_000)
+            }
+        }
+    }
+    LaunchedEffect(device, statsRefreshSec) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (true) {
+                delay(statsRefreshSec * 1_000L)
+                if (device.connectionState.value is ConnectionState.Connected) {
+                    try { device.readBattery() } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+    // Back on the main screen from a menu → refresh.
+    var previousScreen by remember { mutableStateOf(screen) }
+    LaunchedEffect(screen) {
+        if (screen == "main" && previousScreen != "main") refreshStats()
+        previousScreen = screen
+    }
 
     // Listen for alarm-fire / stop / snooze notifications from the watch.
     // ALARM_FIRING also posts a system notification with Stop/Snooze actions
@@ -424,7 +527,10 @@ fun AppRoot() {
     LaunchedEffect(device) {
         device.connectionState.collect { state ->
             when (state) {
-                ConnectionState.Connected -> refreshAlarms()
+                ConnectionState.Connected -> {
+                    lastStatsRefreshMs = System.currentTimeMillis()
+                    refreshAlarms()
+                }
                 ConnectionState.Lost -> {
                     nextAlarmLabel = null
                     if (btAdapter?.isEnabled == true) {
@@ -498,6 +604,66 @@ fun AppRoot() {
     // solving / snoozing).
     BackHandler(enabled = screen != "main" && screen != "puzzle_solve") { navigateBack() }
 
+    fun timesOf(list: List<AlarmConfig>): String =
+        if (list.isEmpty()) "none"
+        else list.take(8).joinToString(", ") { "%02d:%02d".format(it.hour, it.minute) } +
+            if (list.size > 8) ", …" else ""
+
+    alarmsChangedPrompt?.let { (backup, current) ->
+        AlertDialog(
+            onDismissRequest = {
+                changePromptHandledFor = current
+                alarmsChangedPrompt = null
+            },
+            title = { Text("Alarms changed on the watch") },
+            text = {
+                Text(
+                    "The watch now has ${current.size} alarm" + (if (current.size == 1) "" else "s") +
+                        ", but LibreShock last saved ${backup.size}: ${timesOf(backup)}.\n\n" +
+                        "Another app (like the vendor app) may have replaced them.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    alarmsChangedPrompt = null
+                    restoreAlarms(backup)
+                }) { Text("Restore ${backup.size}") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    // Accept the watch's list as the new baseline.
+                    device.connectedAddress?.let { alarmBackup.save(it, current) }
+                    alarmsChangedPrompt = null
+                }) { Text("Keep watch's") }
+            },
+        )
+    }
+
+    watchStuckPrompt?.let { backup ->
+        AlertDialog(
+            onDismissRequest = { watchStuckPrompt = null },
+            title = { Text("Watch isn't answering") },
+            text = {
+                Text(
+                    "The watch didn't return its alarm list. This usually means a save " +
+                        "was interrupted, and the watch ignores reads until one complete " +
+                        "save goes through.\n\nRe-send the ${backup.size} alarm" +
+                        (if (backup.size == 1) "" else "s") +
+                        " LibreShock last saved (${timesOf(backup)}) to fix it?",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    watchStuckPrompt = null
+                    restoreAlarms(backup)
+                }) { Text("Re-send") }
+            },
+            dismissButton = {
+                TextButton(onClick = { watchStuckPrompt = null }) { Text("Not now") }
+            },
+        )
+    }
+
     if (showDiscardEditDialog) {
         AlertDialog(
             onDismissRequest = { showDiscardEditDialog = false },
@@ -544,6 +710,11 @@ fun AppRoot() {
                 prefs = prefs,
                 device = device,
                 padding = padding,
+                statsRefreshSec = statsRefreshSec,
+                onStatsRefreshChange = { seconds ->
+                    statsRefreshSec = seconds
+                    prefs.edit { putInt(PREF_STATS_REFRESH_SEC, seconds) }
+                },
                 onConfettiPreview = {
                     confettiParties = celebrationParties(0.5f, 0.5f)
                     rootScope.launch {
@@ -607,6 +778,21 @@ fun AppRoot() {
                         if (!changed) return@launch
                         alarms = current  // optimistic
                         try { device.setAlarms(current) } catch (_: Exception) {}
+                        refreshAlarms()
+                    }
+                },
+                onDuplicateSeries = { index, copies, minutesApart ->
+                    rootScope.launch {
+                        val current = alarms ?: return@launch
+                        val src = current.getOrNull(index) ?: return@launch
+                        val series = try {
+                            uk.hairyfred.libreshock.ble.duplicateAlarmSeries(src, copies, minutesApart)
+                        } catch (_: IllegalArgumentException) { return@launch }
+                        // Insert right after the original so the series stays together.
+                        val updated = current.take(index + 1) + series + current.drop(index + 1)
+                        alarms = updated  // optimistic
+                        val ok = try { device.setAlarms(updated) } catch (_: Exception) { false }
+                        if (!ok) snackbarHostState.showSnackbar("Couldn't add the copies to the watch")
                         refreshAlarms()
                     }
                 },
@@ -993,11 +1179,19 @@ fun ConnectionFlow(
     }
 }
 
+
+/** While-open battery refresh interval in seconds. */
+private const val PREF_STATS_REFRESH_SEC = "stats_refresh_sec"
+private const val STATS_REFRESH_DEFAULT_SEC = 30
+private val STATS_REFRESH_OPTIONS = listOf(10, 20, 30, 60, 300)
+
 @Composable
 private fun SettingsScreen(
     prefs: SharedPreferences,
     device: ShockDevice,
     padding: PaddingValues,
+    statsRefreshSec: Int,
+    onStatsRefreshChange: (Int) -> Unit,
     onConfettiPreview: () -> Unit,
     onOpenApiSettings: () -> Unit,
 ) {
@@ -1053,6 +1247,27 @@ private fun SettingsScreen(
                 prefs.edit { putBoolean("auto_connect", it) }
             },
         )
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                Text("Refresh battery", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Battery and alarms always refresh when you reopen the " +
+                        "app or go back to the main screen. While the app " +
+                        "stays open, re-read the battery every:",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (seconds in STATS_REFRESH_OPTIONS) {
+                        androidx.compose.material3.FilterChip(
+                            selected = statsRefreshSec == seconds,
+                            onClick = { onStatsRefreshChange(seconds) },
+                            label = { Text(if (seconds < 60) "${seconds}s" else "${seconds / 60}m") },
+                        )
+                    }
+                }
+            }
+        }
         // Background alarm notifications — keeps the BLE alarm-fire
         // listener alive via the foreground service so notifications work
         // when the app is swiped away. Shares the service with Remote API.
@@ -1562,10 +1777,9 @@ private fun StimRow(
             modifier = Modifier.width(56.dp),
             style = MaterialTheme.typography.titleSmall,
         )
-        Slider(
+        uk.hairyfred.libreshock.ui.IntensitySlider(
             value = value,
             onValueChange = onValueChange,
-            valueRange = 0f..100f,
             modifier = Modifier.weight(1f),
         )
         Text(

@@ -3,6 +3,37 @@
 User-facing changes in each release. The release workflow copies the
 section for a tag (e.g. `## v0.2.3`) to the top of its GitHub Release.
 
+## v0.2.4 (2026-11-30)
+
+### Added
+- **Duplicate an alarm into a series.** Long-press an alarm, tap
+  Duplicate, then pick how many copies and how many minutes apart, e.g.
+  06:45 → 06:50, 06:55, 07:00. "Edit a copy" still opens a single copy in
+  the editor. CLI: `alarm --duplicate 1 --copies 3 --spacing 5`.
+- **Main screen stats stay up to date.** Battery and alarms are re-read
+  every time you reopen the app or go back to the main screen from a menu.
+  While the app stays open the battery also refreshes every 30 seconds.
+  Change that under Settings → Refresh battery (10s / 20s / 30s / 1m / 5m).
+- **Restore your alarms if another app replaces them.** LibreShock keeps
+  a copy of the last alarm list it saved. If the watch's alarms change
+  behind its back (for example the vendor app overwrites them), it asks
+  whether to restore them. CLI: `alarm --list` notes the difference and
+  `alarm --restore` puts them back.
+
+### Fixed
+- **"Can't load alarms" for good.** Found the real cause: if saving alarms
+  gets cut off partway, the watch ignores every alarm read until one
+  complete save goes through (which is why saving an alarm in the vendor
+  app used to fix it). Saves now retry from the start if anything goes
+  wrong, and if the watch still isn't answering the app offers to re-send
+  your last saved alarms, which un-sticks it.
+
+### Changed
+- **Intensity sliders move in 10% steps**, like the vendor app.
+- **Debug reports include the watch's event log** (app: Settings → Export
+  debug log; CLI: `debug`). It records alarm saves and app connections,
+  which helps track down alarm problems.
+
 ## v0.2.3 (2026-11-28)
 
 ### Fixed

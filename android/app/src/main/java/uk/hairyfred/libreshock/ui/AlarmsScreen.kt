@@ -97,6 +97,9 @@ fun AlarmsScreen(
     onBulkSetEnabled: (indices: Set<Int>, enabled: Boolean) -> Unit,
     /** Bulk delete. Same single-setAlarms pattern as above. */
     onBulkDelete: (indices: Set<Int>) -> Unit,
+    /** Add [copies] copies of the alarm at [index], each [minutesApart]
+     *  later than the last, right after it in the list. One watch write. */
+    onDuplicateSeries: (index: Int, copies: Int, minutesApart: Int) -> Unit,
 ) {
     // alarms == null means "not loaded yet" (or read failed). Empty list means
     // we have a confirmed empty state. Trigger an initial refresh if we don't
@@ -117,6 +120,8 @@ fun AlarmsScreen(
 
     var showClearDialog by remember { mutableStateOf(false) }
     var showBulkDeleteDialog by remember { mutableStateOf(false) }
+    // Index of the alarm whose Duplicate dialog is open, or null.
+    var duplicateIndex by remember { mutableStateOf<Int?>(null) }
     val scope = rememberCoroutineScope()
     var validating by remember { mutableStateOf(false) }
     var validationResult by remember {
@@ -180,10 +185,9 @@ fun AlarmsScreen(
                 }
                 if (selected.size == 1) {
                     IconButton(onClick = {
-                        // Open the edit screen prefilled with this alarm but
-                        // as a NEW one (index = null → save creates).
-                        val src = selectedAlarms.firstOrNull()
-                        if (src != null) onEdit(src, null)
+                        // Ask how many copies / how far apart. The dialog
+                        // can also open a single copy in the editor.
+                        duplicateIndex = selected.first()
                         selectedIndices = emptySet()
                     }) {
                         Icon(Icons.Filled.ContentCopy, contentDescription = "Duplicate")
@@ -296,6 +300,58 @@ fun AlarmsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { validationResult = null }) { Text("OK") }
+            },
+        )
+    }
+
+    duplicateIndex?.let { idx ->
+        val src = list.getOrNull(idx)
+        if (src == null) { duplicateIndex = null; return@let }
+        var copies by remember(idx) { mutableStateOf(1f) }
+        var minutesApart by remember(idx) { mutableStateOf(5f) }
+        val series = uk.hairyfred.libreshock.ble.duplicateAlarmSeries(
+            src, copies.toInt(), minutesApart.toInt())
+        AlertDialog(
+            onDismissRequest = { duplicateIndex = null },
+            title = { Text("Duplicate %02d:%02d".format(src.hour, src.minute)) },
+            text = {
+                Column {
+                    Text("Copies — ${copies.toInt()}", style = MaterialTheme.typography.titleSmall)
+                    Slider(
+                        value = copies,
+                        onValueChange = { copies = kotlin.math.round(it) },
+                        valueRange = 1f..uk.hairyfred.libreshock.ble.MAX_SERIES_COPIES.toFloat(),
+                        steps = uk.hairyfred.libreshock.ble.MAX_SERIES_COPIES - 2,
+                    )
+                    Text("Minutes apart — ${minutesApart.toInt()}", style = MaterialTheme.typography.titleSmall)
+                    Slider(
+                        value = minutesApart,
+                        onValueChange = { minutesApart = kotlin.math.round(it) },
+                        valueRange = 1f..60f,
+                        steps = 58,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Adds: " + series.joinToString(", ") { "%02d:%02d".format(it.hour, it.minute) },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    duplicateIndex = null
+                    onDuplicateSeries(idx, copies.toInt(), minutesApart.toInt())
+                }) { Text(if (series.size == 1) "Add 1 alarm" else "Add ${series.size} alarms") }
+            },
+            dismissButton = {
+                Row {
+                    // Previous Duplicate behaviour: open one copy in the editor.
+                    TextButton(onClick = {
+                        duplicateIndex = null
+                        onEdit(src, null)
+                    }) { Text("Edit a copy") }
+                    TextButton(onClick = { duplicateIndex = null }) { Text("Cancel") }
+                }
             },
         )
     }
@@ -773,7 +829,7 @@ private fun StimSection(
             if (enabled) {
                 Spacer(Modifier.height(8.dp))
                 Text("Intensity — ${intensity.toInt()}%", style = MaterialTheme.typography.titleSmall)
-                Slider(value = intensity, onValueChange = onIntensityChange, valueRange = 0f..100f)
+                IntensitySlider(value = intensity, onValueChange = onIntensityChange)
                 countSlider?.let {
                     Text("Count — ${it.value.toInt()}", style = MaterialTheme.typography.titleSmall)
                     Slider(value = it.value, onValueChange = it.onChange, valueRange = it.range)

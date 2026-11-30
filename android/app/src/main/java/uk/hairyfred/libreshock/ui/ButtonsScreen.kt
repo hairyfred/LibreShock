@@ -176,10 +176,9 @@ private fun BindingPickerDialog(
                         valueRange = 1f..15f,
                     )
                     Text("Intensity — ${intensity.toInt()}%", style = MaterialTheme.typography.bodySmall)
-                    Slider(
+                    IntensitySlider(
                         value = intensity,
                         onValueChange = { intensity = it },
-                        valueRange = 0f..100f,
                     )
                 }
             }

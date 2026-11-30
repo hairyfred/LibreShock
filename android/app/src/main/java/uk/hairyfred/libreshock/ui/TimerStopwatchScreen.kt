@@ -296,10 +296,9 @@ private fun IntervalEditDialog(
                 }
                 Text("Intensity — ${intensity.toInt()}%",
                     style = MaterialTheme.typography.titleSmall)
-                Slider(
+                IntensitySlider(
                     value = intensity,
                     onValueChange = { intensity = it },
-                    valueRange = 0f..100f,
                 )
                 Text("Every ${everySecs.toInt()} seconds",
                     style = MaterialTheme.typography.titleSmall)

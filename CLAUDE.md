@@ -224,6 +224,23 @@ it on. **The watch sometimes ignores the query entirely.**
 `captures/days_3.btsnoop` packet 685 shows the vendor app's own query
 getting no reply.
 
+**Root cause (reproduced on hardware Nov 30 2026, PC + bleak):** a save
+that's cut off partway (e.g. a BLE error mid-DATA-write, which dropped the
+link) leaves the watch **ignoring every 0x06 query** — zero bytes back —
+until **one complete save** (enter-write / data / finalize / exit-write)
+goes through. That's why "save an alarm in the vendor app" used to fix
+LibreShock's alarm list. Both implementations therefore retry a failed
+save from the start (`ALARM_SAVE_ATTEMPTS = 3`) and keep a local backup of
+the last saved list so the app can offer to re-send it (see below).
+
+**No table-size limit found:** saves and reads worked for every size tried,
+up to 25 alarms / 1793 bytes (16 alarms at 1016-1200 bytes, 17 alarms at
+1017 and 1065 bytes, 21 alarms at 1509 bytes).
+
+**No handshake needed:** cold reads from a fresh PC connection (no clock
+or `0x90` write first) succeeded 3/3. The vendor app's pre-query writes
+are just clock + timezone sync (see "Vendor connect sequence" below).
+
 Both implementations therefore (`_query_alarms_raw` in libreshock.py,
 `queryAlarmsRaw` in ShockDevice.kt):
 - subscribe to CTRL per query and unsubscribe after, like the vendor app
@@ -237,6 +254,43 @@ Both implementations therefore (`_query_alarms_raw` in libreshock.py,
   and Android returns `null`. Never return `[]` on failure: add/edit/delete
   re-read the table and rewrite all of it, so a failed or partial read
   would delete the alarms that weren't read.
+
+### Vendor connect sequence (clock + DST)
+
+On every connect the vendor app writes:
+- char 1005 (handle 0x1d) — the device clock, 8-byte BCD as documented
+- char 7001 (handle 0x90) — `12 0d <next DST change:u32-LE unix time>
+  <UTC offset after it, 15-min units>`. Decoded Nov 30 2026 from the
+  watch event log: May 2026 captures sent `2026-10-25 01:00 UTC, 00`
+  (BST ends); Nov 2026 sends `2027-03-28, 04` (BST starts, +1h). It's
+  timezone/DST info, not an auth token.
+
+LibreShock doesn't send these (not needed for alarms, see above).
+
+### Local alarm backup and restore prompts
+
+Both tools keep the last alarm list LibreShock saved to (or first read
+from) each watch: `~/.config/libreshock/alarms-<mac>.json` for the CLI,
+SharedPreferences `alarm_backup_<mac>` on Android (`AlarmBackup.kt`,
+updated from `ShockDevice.onAlarmsSaved` after every successful save).
+Lists are compared by encoded packet (`alarm_lists_match` /
+`alarmListsMatch`); the armed bit the watch clears when a one-shot fires
+isn't in `AlarmConfig`, so fired alarms don't count as a change.
+- Read differs from backup → Android: "Alarms changed on the watch —
+  Restore N / Keep watch's"; CLI `--list` prints a note.
+- Read gets no reply while connected → Android: "Watch isn't answering —
+  Re-send N alarms?"; CLI suggests `alarm --restore`.
+- `alarm --restore` writes the backup without reading first, so it works
+  on a stuck watch.
+
+### Watch event log (query 0x82)
+
+The 0x82 event log (now included in both debug reports) records phone
+writes (e.g. `0c09 .. 1d <clock>`, `0c08 .. 90 12 0d ..`) and alarm-table
+saves: `31 41 48 <len:u16>` headers followed by per-alarm records
+`00 80 <count> <index> <block>` holding each alarm's HA content. It does
+**not** hold a full copy of each table, so it can show which alarms
+existed but can't reliably rebuild an overwritten list.
 
 ### Alarm-fire / Stop / Snooze notifications (on char 5003)
 - `[0x54, 0x00, alarm_id, 0x00]` - Watch reports alarm `alarm_id` is firing
@@ -663,6 +717,10 @@ app/src/test/java/.../ble/AlarmProtocolTest.kt   # Byte-exact tests vs captures
 - Alarm CRUD: list device alarms, add/edit/delete with time, repeat days, per-stim toggles + intensity, zap count, snooze, stimulus interval
 - Alarm list read is retried and checked for completeness (see "Reading alarms" above). The Alarms screen shows "Reading alarms from the watch..." while a read is in progress and a clear failure message when the watch doesn't answer, instead of sitting on "Loading..." forever
 - Leaving the alarm editor (system back or top-bar arrow) with unsaved changes asks "Discard changes?" first. Unchanged forms close straight away
+- **Duplicate into a series**: in alarm multi-select, Duplicate (one alarm selected) opens a dialog for copies (1-10) and minutes apart (1-60), with a live preview of the times. Copies are inserted right after the original in one watch write. "Edit a copy" keeps the old open-in-editor behaviour. Logic is `duplicateAlarmSeries` (AlarmProtocol.kt) / `duplicate_alarm_series` (libreshock.py, CLI `alarm --duplicate N --copies C --spacing M`); crossing midnight rotates a repeating alarm's day mask forward a day
+- **Main-screen stats auto-refresh**: battery + alarm list are re-read every time the app returns to the foreground and every time the user navigates back to the main screen (`refreshStats()`, skipped if one ran in the last 3 s). While the app stays open the battery alone is re-read every N seconds (Settings → Refresh battery: 10s / 20s / 30s / 1m / 5m, default 30s, pref `stats_refresh_sec`). The alarm list is deliberately not polled: a read holds the GATT mutex ~2 s and would delay instant actions. The next-alarm label is recomputed from the cached list every minute without a BLE read. All paused in the background via `repeatOnLifecycle(STARTED)`
+- **Intensity sliders** use the shared `IntensitySlider` (ui/IntensitySlider.kt): 0-100% in 10% steps like the vendor app, values rounded exactly
+- **Alarm restore prompts** (see "Local alarm backup and restore prompts" above): offers to restore the last saved list when another app replaced the watch's alarms, and to re-send it when the watch stops answering reads
 - Every GATT read/write/descriptor op has a 5 s timeout, and pending ops are failed on disconnect, so one lost BLE callback can't hold the GATT mutex and freeze every later BLE call
 - Time entry uses Material 3 TimePicker (clock dial) in a dialog opened by tapping the time card
 - Fire/stop/snooze: when the watch fires an alarm (0x54 notification on char 5003), an in-app dialog pops up with Stop and Snooze buttons. Dialog auto-dismisses if the user stops/snoozes on the watch directly (0x55/0x56 confirmation). In addition to the in-app dialog, a system notification with Stop / Snooze actions is posted via [AlarmNotifier](app/src/main/java/uk/hairyfred/libreshock/ui/AlarmNotifier.kt) — works while the app process is alive (foreground or backgrounded), even if the dialog isn't on-screen. The notification is dismissed automatically when the watch confirms stop/snooze. Lightweight (no foreground service) — won't fire if the user swipes the app away because the BLE connection dies with the process.

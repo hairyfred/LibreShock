@@ -112,6 +112,31 @@ internal fun crc16Ccitt(data: ByteArray): Int {
     return crc
 }
 
+const val MAX_SERIES_COPIES = 10
+
+/** [copies] copies of [alarm] spaced [minutesApart] after it. Mirrors
+ *  libreshock.py's duplicate_alarm_series.
+ *
+ *  E.g. a 06:45 alarm with copies = 3, minutesApart = 5 gives 06:50, 06:55
+ *  and 07:00. Everything except the time is copied. If a copy lands past
+ *  midnight, a repeating alarm's day mask moves forward a day, so a
+ *  Mon 23:55 alarm copied to 00:05 fires early Tuesday. One-shot alarms
+ *  (mask 0) stay one-shot. */
+fun duplicateAlarmSeries(alarm: AlarmConfig, copies: Int, minutesApart: Int): List<AlarmConfig> {
+    require(copies in 1..MAX_SERIES_COPIES) { "copies must be 1-$MAX_SERIES_COPIES" }
+    require(minutesApart in 1..720) { "minutes apart must be 1-720" }
+    val start = alarm.hour * 60 + alarm.minute
+    return (1..copies).map { i ->
+        val total = start + i * minutesApart
+        val daysOn = (total / 1440) % 7
+        var mask = alarm.weekdays and 0x7F
+        if (daysOn != 0 && mask != 0) {
+            mask = ((mask shl daysOn) or (mask ushr (7 - daysOn))) and 0x7F
+        }
+        alarm.copy(hour = (total % 1440) / 60, minute = total % 60, weekdays = mask)
+    }
+}
+
 /** Return the complete AH frame at the start of [buf] if it's all there and
  *  well-formed, else null. Mirrors libreshock.py's alarm_reply_frame.
  *

@@ -1,6 +1,8 @@
 package uk.hairyfred.libreshock
 
 import android.app.Application
+import android.content.Context
+import uk.hairyfred.libreshock.ble.AlarmBackup
 import uk.hairyfred.libreshock.ble.ShockDevice
 
 /**
@@ -13,8 +15,23 @@ import uk.hairyfred.libreshock.ble.ShockDevice
  *  [Context.shockDevice] below.
  */
 class LibreShockApp : Application() {
-    val device: ShockDevice by lazy { ShockDevice(applicationContext) }
+    /** Local copy of the last alarm list saved to each watch. */
+    val alarmBackup: AlarmBackup by lazy {
+        AlarmBackup(getSharedPreferences("libreshock", Context.MODE_PRIVATE))
+    }
+
+    val device: ShockDevice by lazy {
+        ShockDevice(applicationContext).also { d ->
+            // Every successful save, from any screen or the Remote API
+            // service, becomes the new backup.
+            d.onAlarmsSaved = { mac, alarms -> alarmBackup.save(mac, alarms) }
+        }
+    }
 }
+
+/** Read the process-scoped [AlarmBackup] from anywhere with a Context. */
+fun android.content.Context.alarmBackup(): AlarmBackup =
+    (applicationContext as LibreShockApp).alarmBackup
 
 /** Read the process-scoped [ShockDevice] from anywhere with a Context. */
 fun android.content.Context.shockDevice(): ShockDevice =
