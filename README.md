@@ -28,6 +28,7 @@ Two interfaces:
 | Feature | App | CLI |
 |---|:-:|:-:|
 | Create, edit, enable/disable, delete, per-day repeats | ✓ | ✓ |
+| Sort by time of day, next to ring, newest, or watch order | ✓ | ✓ |
 | Duplicate into a series (e.g. 06:45 → 06:50, 06:55, 07:00) | ✓ | ✓ |
 | Stop or snooze a ringing alarm | ✓ | ✓ |
 | Backup + restore if another app replaces your alarms | ✓ | ✓ |
@@ -72,8 +73,8 @@ minutes. Times the watch wasn't worn (e.g. charging) are skipped.
 | Battery level | ✓ | ✓ |
 | Device info: model, serial, firmware, clock, timezone | ✓ | ✓ |
 | Debug report for bug reports (includes the watch's event log) | ✓ | ✓ |
-| Battery history graph | ✓ | – |
-| Live battery + next alarm on the main screen | ✓ | – |
+| Battery history (last 14 days) | ✓ graph | ✓ `--history` |
+| Live battery (red below 10%) + next alarm on the main screen | ✓ | – |
 
 ### App and integrations
 

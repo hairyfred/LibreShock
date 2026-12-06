@@ -162,6 +162,14 @@ fun AppRoot() {
     var stuckPromptShown by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("libreshock", Context.MODE_PRIVATE) }
+    // Alarm list display order, remembered between launches.
+    var alarmSort by remember {
+        mutableStateOf(
+            uk.hairyfred.libreshock.ble.AlarmSort.entries.firstOrNull {
+                it.name == prefs.getString(PREF_ALARM_SORT, null)
+            } ?: uk.hairyfred.libreshock.ble.AlarmSort.TIME
+        )
+    }
     // How often (seconds) to re-read the battery while the app stays open.
     // Changed from Settings.
     var statsRefreshSec by remember {
@@ -765,6 +773,11 @@ fun AppRoot() {
             "alarms" -> AlarmsScreen(
                 alarms = alarms,
                 padding = padding,
+                sort = alarmSort,
+                onSortChange = {
+                    alarmSort = it
+                    prefs.edit { putString(PREF_ALARM_SORT, it.name) }
+                },
                 loading = alarmLoadsInFlight > 0,
                 loadFailed = alarmsLoadFailed,
                 onRefresh = { rootScope.launch { refreshAlarms() } },
@@ -1137,10 +1150,23 @@ fun ConnectionFlow(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        val displayStatus = if (isConnected && batteryPercent != null) {
-            "$status  •  Battery $batteryPercent%"
-        } else {
-            status
+        // Low battery (< 10%): only the "Battery X%" part turns a strong red.
+        val lowBattery = isConnected && batteryPercent != null && batteryPercent < LOW_BATTERY_PERCENT
+        val displayStatus = androidx.compose.ui.text.buildAnnotatedString {
+            append(status)
+            if (isConnected && batteryPercent != null) {
+                append("  •  ")
+                if (lowBattery) {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(
+                        color = LOW_BATTERY_RED,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    ))
+                    append("Battery $batteryPercent%")
+                    pop()
+                } else {
+                    append("Battery $batteryPercent%")
+                }
+            }
         }
         Text(displayStatus, style = MaterialTheme.typography.bodyMedium)
         if (isConnected && nextAlarmLabel != null) {
@@ -1216,6 +1242,14 @@ fun ConnectionFlow(
     }
 }
 
+
+/** Below this the main-screen battery line turns red. */
+private const val LOW_BATTERY_PERCENT = 10
+/** Strong red for the low-battery text (brighter than the theme's error colour). */
+private val LOW_BATTERY_RED = androidx.compose.ui.graphics.Color(0xFFFF3B30)
+
+/** Alarm list sort order (AlarmSort name). */
+private const val PREF_ALARM_SORT = "alarm_sort"
 
 /** While-open battery refresh interval in seconds. */
 private const val PREF_STATS_REFRESH_SEC = "stats_refresh_sec"

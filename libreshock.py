@@ -1642,6 +1642,129 @@ def alarm_lists_match(a: List[AlarmConfig], b: List[AlarmConfig]) -> bool:
     return _build_alarm_packet(a) == _build_alarm_packet(b)
 
 
+# ---- Battery history ----
+# A local log of battery readings per watch, so `battery --history` can show
+# how the level changed over time. Same rules as the Android BatteryHistory:
+# a reading is saved only if it's the first, the level moved by 2% or more
+# (the watch's reading flickers by 1%), or 10 minutes have passed since the
+# last saved one; anything older than 14 days is deleted. File format: one `<unix ms>,<percent>` line per sample.
+BATTERY_HISTORY_MIN_INTERVAL_S = 10 * 60
+BATTERY_HISTORY_MIN_CHANGE = 2
+BATTERY_HISTORY_MAX_AGE_S = 14 * 24 * 3600
+
+
+def _battery_history_path(address: Optional[str]) -> str:
+    key = (address or 'default').replace(':', '').replace('-', '').lower()
+    return os.path.join(ALARM_BACKUP_DIR, f'battery-{key}.csv')
+
+
+def load_battery_history(address: Optional[str] = None,
+                         now: Optional[float] = None) -> List[tuple]:
+    """[(unix seconds, percent), ...] oldest first, last 14 days only.
+    With no address, uses the most recently updated watch's log."""
+    import glob
+    path = _battery_history_path(address)
+    if address is None and not os.path.exists(path):
+        files = glob.glob(os.path.join(ALARM_BACKUP_DIR, 'battery-*.csv'))
+        if not files:
+            return []
+        path = max(files, key=os.path.getmtime)
+    now = now if now is not None else datetime.datetime.now().timestamp()
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                parts = line.strip().split(',')
+                if len(parts) != 2:
+                    continue
+                try:
+                    ts, pct = int(parts[0]) / 1000.0, int(parts[1])
+                except ValueError:
+                    continue
+                if now - ts <= BATTERY_HISTORY_MAX_AGE_S:
+                    out.append((ts, pct))
+    except OSError:
+        return []
+    return sorted(out)
+
+
+def record_battery_sample(address: Optional[str], percent: int,
+                          now: Optional[float] = None) -> bool:
+    """Save a reading if it's new information. Returns True if saved."""
+    now = now if now is not None else datetime.datetime.now().timestamp()
+    history = load_battery_history(address, now)
+    if history:
+        last_ts, last_pct = history[-1]
+        if (abs(percent - last_pct) < BATTERY_HISTORY_MIN_CHANGE
+                and now - last_ts < BATTERY_HISTORY_MIN_INTERVAL_S):
+            return False
+    history.append((now, percent))
+    try:
+        os.makedirs(ALARM_BACKUP_DIR, exist_ok=True)
+        # Rewrite rather than append, so samples past 14 days are deleted.
+        with open(_battery_history_path(address), 'w') as f:
+            for ts, pct in history:
+                f.write(f"{int(ts * 1000)},{pct}\n")
+    except OSError as e:
+        print(f"(couldn't save battery history: {e})")
+        return False
+    return True
+
+
+# ---- Alarm list sorting ----
+# Display order only. The watch stores alarms in the order they were saved,
+# and commands like `--enable N` use that position, so sorting returns
+# positions rather than reordering the list. Mirrors the Android AlarmSort.
+ALARM_SORTS = ('time', 'soonest', 'newest', 'watch')
+
+
+def alarm_next_fire(cfg: AlarmConfig,
+                    now: Optional[datetime.datetime] = None) -> Optional[datetime.datetime]:
+    """When this alarm will next ring, ignoring whether it's enabled.
+    One-shot alarms (no repeat days) ring today if the time hasn't passed,
+    else tomorrow."""
+    now = now or datetime.datetime.now()
+    mask = cfg.weekdays & 0x7F
+    at = datetime.time(min(max(cfg.hour, 0), 23), min(max(cfg.minute, 0), 59))
+    if mask == 0:
+        today = datetime.datetime.combine(now.date(), at)
+        return today if today > now else today + datetime.timedelta(days=1)
+    for offset in range(8):
+        date = now.date() + datetime.timedelta(days=offset)
+        bit = 1 << ((date.weekday() + 1) % 7)   # Sun=0x01, Mon=0x02 ... Sat=0x40
+        if not mask & bit:
+            continue
+        candidate = datetime.datetime.combine(date, at)
+        if offset == 0 and candidate <= now:
+            continue
+        return candidate
+    return None
+
+
+def sorted_alarm_indices(alarms: List[AlarmConfig], by: str = 'time',
+                         now: Optional[datetime.datetime] = None) -> List[int]:
+    """Watch positions (0-based) in display order.
+    - 'time': time of day, earliest first (06:00, 06:30, 07:00)
+    - 'soonest': enabled alarms by when they next ring, then disabled ones
+      by time of day
+    - 'newest': most recently added first (end of the watch's list)
+    - 'watch': the order the alarms are stored on the watch"""
+    idx = list(range(len(alarms)))
+    if by == 'watch':
+        return idx
+    if by == 'newest':
+        return idx[::-1]
+    by_time = lambda i: (alarms[i].hour, alarms[i].minute, i)
+    if by == 'soonest':
+        now = now or datetime.datetime.now()
+        def key(i):
+            a = alarms[i]
+            nxt = alarm_next_fire(a, now) if a.enabled else None
+            return (0, nxt, i) if nxt else (1, datetime.datetime.max, by_time(i))
+        return sorted(idx, key=key)
+    return sorted(idx, key=by_time)
+
+
 MAX_SERIES_COPIES = 10
 
 
@@ -1959,6 +2082,13 @@ async def main():
                              "raw armed-state bytes for internal-consistency bugs "
                              "(e.g. an alarm that looks disabled but the watch will "
                              "still fire). Reports any inconsistencies found.")
+    parser.add_argument("--history", action="store_true",
+                        help="With 'battery': show the logged battery readings from the "
+                             "last 14 days (no watch connection needed)")
+    parser.add_argument("--sort", choices=ALARM_SORTS, default="time",
+                        help="With 'alarm --list': order by time of day (default), "
+                             "soonest (next to ring first), newest (last added first) "
+                             "or watch (as stored on the watch)")
     parser.add_argument("-l", "--list", action="store_true",
                         help="List current alarms")
     parser.add_argument("--restore", action="store_true",
@@ -2070,6 +2200,23 @@ async def main():
         print_help()
         return
 
+    # Battery history is read from the local log: no connection needed.
+    if args.action == "battery" and args.history:
+        history = load_battery_history(args.address)
+        if not history:
+            print("No battery history yet. Run `python libreshock.py battery` "
+                  "to take a reading (each one is logged).")
+            return
+        print(f"Battery history (last 14 days, {len(history)} readings):")
+        prev_day = None
+        for ts, pct in history:
+            dt = datetime.datetime.fromtimestamp(ts)
+            day = dt.strftime('%a %d %b')
+            bar = '#' * round(pct / 5)
+            print(f"  {day if day != prev_day else '':10s} {dt:%H:%M}  {pct:3d}%  {bar}")
+            prev_day = day
+        return
+
     device = ShockDevice(args.address)
 
     if not await device.connect():
@@ -2098,11 +2245,11 @@ async def main():
                 if not sessions:
                     print("No sleep sessions found (or fetch failed).")
                 else:
-                    from datetime import datetime, timezone
+                    from datetime import datetime as _dt, timezone
                     print(f"Found {len(sessions)} sleep sessions on watch:")
                     for s in sessions:
                         try:
-                            dt = datetime.fromtimestamp(s.timestamp, tz=timezone.utc)
+                            dt = _dt.fromtimestamp(s.timestamp, tz=timezone.utc)
                             dt_str = dt.astimezone().strftime("%Y-%m-%d %H:%M %Z")
                         except Exception:
                             dt_str = f"ts={s.timestamp}"
@@ -2118,9 +2265,9 @@ async def main():
                                 print(f"        ({decoded.skipped_not_worn} period(s) skipped: "
                                       f"watch not worn, e.g. charging)")
                             for night in decoded.nights:
-                                bt = datetime.fromtimestamp(
+                                bt = _dt.fromtimestamp(
                                     night.bedtime, tz=timezone.utc).astimezone()
-                                wk = datetime.fromtimestamp(
+                                wk = _dt.fromtimestamp(
                                     night.wake_time, tz=timezone.utc).astimezone()
                                 total_min = night.duration_seconds // 60
                                 print(f"        bed {bt.strftime('%a %d %b %H:%M')} "
@@ -2219,6 +2366,7 @@ async def main():
                 print("Could not read battery")
             else:
                 print(f"Battery: {level}%")
+                record_battery_sample(device.address, level)
         elif args.action == "info":
             info = await device.read_device_info()
             if not info:
@@ -2255,9 +2403,13 @@ async def main():
             elif args.list:
                 alarms = await device.list_alarms()
                 if alarms:
-                    print("\nCurrent Alarms:")
-                    for i, cfg in enumerate(alarms, 1):
-                        _print_alarm(i, cfg)
+                    order = sorted_alarm_indices(alarms, args.sort)
+                    label = {'time': 'by time of day', 'soonest': 'next to ring first',
+                             'newest': 'newest first', 'watch': 'in watch order'}[args.sort]
+                    print(f"\nCurrent Alarms ({label}; the number is what "
+                          f"--enable/--disable/--duplicate use):")
+                    for i in order:
+                        _print_alarm(i + 1, alarms[i])
                 else:
                     print("No alarms set")
                 backup = load_alarm_backup(device.address)

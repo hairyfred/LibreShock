@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,7 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -81,6 +82,9 @@ private val DAY_BITS = listOf(
 fun AlarmsScreen(
     alarms: List<AlarmConfig>?,
     padding: PaddingValues,
+    /** Display order of the list (doesn't change the watch's own order). */
+    sort: uk.hairyfred.libreshock.ble.AlarmSort,
+    onSortChange: (uk.hairyfred.libreshock.ble.AlarmSort) -> Unit,
     /** True while an alarm read from the watch is in progress. */
     loading: Boolean,
     /** True if the most recent alarm read failed (watch never replied). */
@@ -222,15 +226,53 @@ fun AlarmsScreen(
                         }
                     },
                 ) { Text(if (validating) "Validating…" else "Validate") }
+                // Sort order: an icon + dropdown so it doesn't take a row.
+                Box {
+                    var sortMenuOpen by remember { mutableStateOf(false) }
+                    IconButton(onClick = { sortMenuOpen = true }) {
+                        Icon(
+                            Icons.Filled.SwapVert,
+                            contentDescription = "Sort: ${sort.label}",
+                        )
+                    }
+                    androidx.compose.material3.DropdownMenu(
+                        expanded = sortMenuOpen,
+                        onDismissRequest = { sortMenuOpen = false },
+                    ) {
+                        Text(
+                            "Sort by",
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                        for (option in uk.hairyfred.libreshock.ble.AlarmSort.entries) {
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text(option.label) },
+                                onClick = {
+                                    onSortChange(option)
+                                    sortMenuOpen = false
+                                },
+                                trailingIcon = {
+                                    if (option == sort) Icon(Icons.Filled.Check, contentDescription = "Selected")
+                                },
+                            )
+                        }
+                    }
+                }
             }
         }
         statusText?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
 
+        // Cards are shown in [sort] order but every action uses the alarm's
+        // position in the watch's list, which is what the save code expects.
+        val order = remember(list, sort) {
+            uk.hairyfred.libreshock.ble.sortedAlarmIndices(list, sort)
+        }
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            itemsIndexed(list) { index, alarm ->
+            items(order, key = { it }) { index ->
+                val alarm = list[index]
                 AlarmCard(
                     alarm = alarm,
                     selected = index in selectedIndices,

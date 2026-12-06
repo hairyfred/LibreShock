@@ -25,7 +25,7 @@ each run, so no address needs to be passed.
 | `alarm` | Manage alarms (see sub-commands below) |
 | `stop` | Stop a currently-firing alarm |
 | `snooze` | Snooze a currently-firing alarm |
-| `battery` | Show the watch's battery percentage |
+| `battery` | Show the watch's battery percentage (and log it); `--history` shows the last 14 days |
 | `info` | Show device info (name, model, serial, firmware, clock, timezone) |
 | `sleep` | Enable/disable automatic sleep tracking (`--on` / `--off`) |
 | `handraise` | Configure hand-raise detection (`--on`/`--off`, `--hand`, `--wrist`, `--stim`) |
@@ -58,7 +58,8 @@ Common flags:
 ## Alarms
 
 ```
-python libreshock.py alarm --list                  # what's on the device
+python libreshock.py alarm --list                  # what's on the device, by time of day
+python libreshock.py alarm --list --sort soonest    # next to ring first (or: newest, watch)
 python libreshock.py alarm --clear                 # remove all alarms
 
 # Wednesday 07:30 alarm with vibe + zap, no beep
@@ -115,6 +116,10 @@ Alarm flags:
 - `--enable N`, `--disable N` — flip the "alarm on" flag for the alarm at
   1-based index N (see `--list` for indexes). Keeps the alarm in the list;
   only stops/starts it firing
+- `--sort time|soonest|newest|watch` — order for `--list`: time of day
+  (default), next to ring first (disabled alarms last), most recently
+  added first, or the order they're stored on the watch. Each alarm keeps its own number, so `--enable N` and friends
+  still work whatever the sort
 - `--restore` — re-send the last alarm list LibreShock saved to this watch
   (from the local backup). Doesn't read first, so it also un-sticks a watch
   that stopped answering after an interrupted save
@@ -174,6 +179,7 @@ python libreshock.py snooze    # silences and re-fires after the snooze interval
 
 ```
 python libreshock.py battery   # one-line battery %
+python libreshock.py battery --history   # last 14 days of logged readings (no watch needed)
 python libreshock.py info      # name, manufacturer, model, serial,
                                # firmware/hardware, on-device clock, timezone
 python libreshock.py status    # current vibe/beep/zap/LED raw config bytes

@@ -24,7 +24,8 @@ fun nextEnabledAlarm(
     return withFire.minByOrNull { it.second }
 }
 
-private fun nextFireTime(a: AlarmConfig, now: LocalDateTime): LocalDateTime? {
+/** When [a] will next ring, ignoring whether it's enabled. */
+internal fun nextFireTime(a: AlarmConfig, now: LocalDateTime): LocalDateTime? {
     val mask = a.weekdays and 0x7F
     val alarmTime = LocalTime.of(a.hour.coerceIn(0, 23), a.minute.coerceIn(0, 59))
 

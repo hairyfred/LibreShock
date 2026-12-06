@@ -3,6 +3,27 @@
 User-facing changes in each release. The release workflow copies the
 section for a tag (e.g. `## v0.2.3`) to the top of its GitHub Release.
 
+## v0.2.6 (2026-12-06)
+
+### Added
+- **Alarms are listed in time order.** The alarm list now shows 06:00,
+  06:30, 07:00… by default. Tap the ⇅ button next to Validate to switch to
+  **Next to ring** (the alarm that goes off soonest first, so a Monday
+  alarm tops the list on Sunday night), **Newest** (last added first) or
+  **Watch order** (the order they're stored on the watch).
+  The app remembers your choice. CLI: `alarm --list --sort soonest`.
+- **Battery history in the CLI.** `python libreshock.py battery` now logs
+  each reading, and `battery --history` shows the last 14 days (works
+  without the watch connected).
+- **Low battery stands out.** On the main screen, "Battery X%" turns bold
+  red when the watch is below 10%.
+
+### Fixed
+- **Battery history stays small and accurate.** The app was saving a
+  reading every 30 seconds (and every 1% flicker) and never deleting old
+  ones. It now saves only when the level moves 2% or more, or every 10
+  minutes, and deletes readings older than 14 days.
+
 ## v0.2.5 (2026-11-30)
 
 ### Added
