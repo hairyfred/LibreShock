@@ -12,9 +12,11 @@ import json
 import os
 import argparse
 import struct
+import subprocess
+import time
 import copy
 from dataclasses import dataclass, field
-from typing import Optional, List
+from typing import Dict, List, Optional, Tuple
 from bleak import BleakScanner, BleakClient
 
 
@@ -174,7 +176,14 @@ def tns_intensity_to_byte(percent: int) -> int:
 
 
 def tns_intensity_from_byte(byte_val: int) -> int:
-    """Inverse of tns_intensity_to_byte. Returns 0-100."""
+    """Inverse of tns_intensity_to_byte. Returns 0-100.
+
+    Several percents share each byte, so prefer the 10% step (what the
+    sliders use) that encodes to it: 0x2a reads back as 50%, not 48%.
+    """
+    for pct in range(0, 101, 10):
+        if tns_intensity_to_byte(pct) == byte_val:
+            return pct
     clamped = max(TNS_INTENSITY_MIN, min(TNS_INTENSITY_MAX, byte_val))
     # Round up so the parsed percent re-encodes to the same byte.
     return ((clamped - TNS_INTENSITY_MIN) * 100 + TNS_INTENSITY_RANGE - 1) // TNS_INTENSITY_RANGE
@@ -217,6 +226,47 @@ def build_tns_config(config: TnsConfig) -> bytes:
         indicator & 0xFF,
     ]) + intervals_data
     return bytes([0x22]) + struct.pack('<H', len(body)) + body + bytes([0x00])
+
+
+def format_tns_config(config: TnsConfig) -> str:
+    """One-line description, e.g. 'Timer for 60s: zap 50% every 5s'."""
+    names = {TnsStim.VIBE: "vibe", TnsStim.BEEP: "beep", TnsStim.ZAP: "zap"}
+    ivs = ", ".join(f"{names.get(iv.stim, '?')} {iv.intensity}% every {iv.every_seconds}s"
+                    for iv in config.intervals) or "(no intervals)"
+    name = "Timer" if config.mode == TnsMode.TIMER else "Stopwatch"
+    dur = (f" for {config.duration_seconds}s"
+           if config.mode == TnsMode.TIMER and config.duration_seconds > 0 else "")
+    return f"{name}{dur}: {ivs}"
+
+
+def parse_tns_reply(data: bytes) -> Optional[TnsConfig]:
+    """Decode the watch's reply to a Timer/Stopwatch read (`10 12` / `10 13`
+    written to char 7001).
+
+    The reply is `12` + the same body build_tns_config writes + `00`, e.g.
+    `12 12 f5 02 01 00 f0 04 03 34 05 00` = Timer, zap 100% every 5 s.
+    A mode with nothing stored replies just `12 <mode>`. Returns None if
+    the bytes aren't a complete reply (more notifications may follow).
+    """
+    if len(data) < 2 or data[0] != 0x12 or data[1] not in (TnsMode.TIMER, TnsMode.STOPWATCH):
+        return None
+    mode = data[1]
+    if len(data) == 2:
+        return TnsConfig(mode=mode)
+    if len(data) < 8 or data[2:5] != b'\xf5\x02\x01' or data[6] != 0xf0:
+        return None
+    ivd = data[8:8 + data[7] - 1]
+    if len(ivd) != data[7] - 1:
+        return None
+    intervals = []
+    for off in range(0, len(ivd), 4):  # 3-byte intervals, 00 between them
+        chunk = ivd[off:off + 3]
+        if len(chunk) < 3:
+            return None
+        intervals.append(TnsInterval(stim=chunk[0],
+                                     intensity=tns_intensity_from_byte(chunk[1]),
+                                     every_seconds=chunk[2]))
+    return TnsConfig(mode=mode, duration_seconds=data[5], intervals=intervals)
 
 
 @dataclass
@@ -690,6 +740,74 @@ BUTTON_SLOTS = {
 BUTTON_ACTIONS = ("vibrate", "vibe", "beep", "zap", "shock",
                   "stopwatch", "timer", "sleep", "disabled", "off")
 
+BUTTON_SLOT_NAMES = {1: "top-short", 2: "mid-short", 3: "lower-short",
+                     4: "top-long", 5: "mid-long", 6: "lower-long"}
+
+# Live events (service 156e2000, char 2002 "Events"). Every button press is
+# reported here as `05 <button><press>`, whatever the button is bound to on
+# the watch, including "disabled" slots. button: 1=top, 2=middle, 4=lower;
+# press: 1=quick, 3=long. Verified Dec 9 2026 (05 23 = middle long, 05 43 =
+# lower long, 05 11 = top quick, 05 41 = lower quick). While subscribed the
+# watch also sends a small `02 ...` status record every ~3 s, so only listen
+# when something needs the presses. Char 2004 ("BC") is just a press counter.
+CHAR_LIVE_EVENTS = "00002002-0000-1000-8000-00805f9b34fb"
+_PRESS_BUTTONS = {0x1: "top", 0x2: "mid", 0x4: "lower"}
+_PRESS_KINDS = {0x1: "short", 0x3: "long"}
+
+
+def parse_button_press(data: bytes) -> Optional[str]:
+    """Slot name ('mid-long' etc.) for a button-press event on char 2002,
+    or None if `data` isn't one we recognise."""
+    if len(data) != 2 or data[0] != 0x05:
+        return None
+    button = _PRESS_BUTTONS.get(data[1] >> 4)
+    kind = _PRESS_KINDS.get(data[1] & 0x0F)
+    return f"{button}-{kind}" if button and kind else None
+
+
+@dataclass
+class ButtonBinding:
+    """What one button slot does, as read back from the watch."""
+    action: str          # vibrate / beep / zap / stopwatch / timer / sleep / disabled / unknown
+    count: int = 1       # vibrate / beep / zap only
+    intensity: int = 0   # vibrate / beep / zap only
+    raw: bytes = b''
+
+    def summary(self) -> str:
+        if self.action in ("vibrate", "beep", "zap"):
+            return f"{self.action} x{self.count} @ {self.intensity}%"
+        if self.action == "unknown":
+            return f"unknown ({self.raw.hex()})"
+        return self.action
+
+
+def parse_button_binding(data: bytes) -> Optional[Tuple[int, ButtonBinding]]:
+    """Decode one reply to the button read (`01 01` written to char 7001).
+
+    The watch sends one notification per slot: `01 <slot> <binding>`, where
+    <binding> uses the same layout set_button writes, e.g.
+    `01 01 01 41 0c 64 16 16` = top short: vibrate x1 @ 100%. The count's
+    0x40 flag isn't always echoed (zap reads back `03 01 4f`), so only the
+    low nibble is used. Returns (slot_id, binding) or None.
+    """
+    if len(data) < 3 or data[0] != 0x01 or data[1] not in BUTTON_SLOT_NAMES:
+        return None
+    slot, cls, p = data[1], data[2], data[3:]
+    raw = bytes(data[2:])
+    if cls in (0x01, 0x02) and len(p) >= 3:
+        b = ButtonBinding("vibrate" if cls == 0x01 else "beep", (p[0] & 0x0F) or 1, p[2], raw)
+    elif cls == 0x03 and len(p) >= 2:
+        b = ButtonBinding("zap", (p[0] & 0x0F) or 1, p[1], raw)
+    elif cls == 0x11 and len(p) >= 3 and p[2] in (1, 2):
+        b = ButtonBinding("stopwatch" if p[2] == 1 else "timer", raw=raw)
+    elif cls == 0x13:
+        b = ButtonBinding("sleep", raw=raw)
+    elif cls == 0xFF:
+        b = ButtonBinding("disabled", raw=raw)
+    else:
+        b = ButtonBinding("unknown", raw=raw)
+    return slot, b
+
 # Hand-raise detection (service 156e1000, char 1006, user description "HD").
 # 4-byte payload: [flags, 0x70, stim_type, intensity].
 #   flags bit 0 = enabled, bits 1+2 always set, bit 3 = inside wrist,
@@ -746,6 +864,22 @@ TRIGGER_FLAG = 0x80
 ENABLED_FLAG = 0x01
 TRIGGER_ENABLED = TRIGGER_FLAG | ENABLED_FLAG  # 0x81
 
+# Instant vibrate/beep: the pulse count is the low 3 bits of byte 0, so
+# 0x81 = 1 pulse ... 0x87 = 7 pulses (verified on the watch Dec 9 2026:
+# 0x82 -> 2, 0x83 -> 3, 0x85 -> 5, 0x87 -> 7, and 0x8a -> 2, so bit 0x08
+# isn't part of the count). Byte 1, the old "count" byte, is ignored.
+MAX_ACTION_COUNT = 7
+
+
+def encode_instant_action(intensity: int, count: int = 1,
+                          on_time: int = 22, off_time: int = 22) -> bytes:
+    """Vibrate/beep trigger payload: [0x80 | count, 1, intensity, on, off]."""
+    if not 1 <= count <= MAX_ACTION_COUNT:
+        raise ValueError(f"count must be 1-{MAX_ACTION_COUNT}, got {count}")
+    if not 0 <= intensity <= 100:
+        raise ValueError(f"intensity must be 0-100, got {intensity}")
+    return bytes([TRIGGER_FLAG | count, 1, intensity, on_time, off_time])
+
 
 _MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -764,6 +898,73 @@ def _format_timezone(raw: str) -> str:
     minutes = digits[-2:]
     hours = digits[:-2].lstrip("0") or "0"
     return f"UTC {sign}{hours}:{minutes}"
+
+
+def encode_device_time(when: Optional[datetime.datetime] = None) -> bytes:
+    """The 8-byte clock value for char 1005, as the vendor app writes it on
+    every connect:
+
+        [sec, min, hour, day, weekday, month, year-2000, utc_offset]
+
+    Date/time fields are BCD local time, weekday is 0=Sunday..6=Saturday,
+    and utc_offset is the local UTC offset in 15-minute steps (UK: 00 in
+    winter, 04 in summer). Checked against a vendor write (`0310111700052604`
+    = Sun 17 May 2026 11:10:03 BST) and a watch readback (`2057183001112600`
+    = Mon 30 Nov 2026 18:57:20 GMT). Negative offsets are unverified and
+    sent as a signed byte.
+    """
+    when = when or datetime.datetime.now().astimezone()
+    if when.tzinfo is None:
+        when = when.astimezone()
+    bcd = lambda v: ((v // 10) << 4) | (v % 10)
+    offset = when.utcoffset() or datetime.timedelta(0)
+    quarters = int(offset.total_seconds() // 900) & 0xFF
+    weekday = (when.weekday() + 1) % 7          # Python Mon=0 -> watch Sun=0
+    return bytes([bcd(when.second), bcd(when.minute), bcd(when.hour), bcd(when.day),
+                  weekday, bcd(when.month), bcd(when.year % 100), quarters])
+
+
+def _local_utc_offset(ts: float) -> int:
+    """This computer's UTC offset in seconds at unix time `ts` (system tz rules)."""
+    return time.localtime(ts).tm_gmtoff
+
+
+def next_utc_offset_change(now: Optional[float] = None, offset_at=_local_utc_offset,
+                           horizon_days: int = 400) -> Optional[tuple]:
+    """(unix time of the next clock change, UTC offset in seconds after it),
+    or None if the timezone has no clock changes in the next ~year."""
+    now = now if now is not None else time.time()
+    start = offset_at(now)
+    step = 3600
+    t = now
+    while t < now + horizon_days * 86400:
+        t2 = t + step
+        if offset_at(t2) != start:
+            lo, hi = t, t2              # binary search to the exact second
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if offset_at(mid) == start:
+                    lo = mid
+                else:
+                    hi = mid
+            return int(hi), offset_at(hi)
+        t = t2
+    return None
+
+
+def encode_dst_info(now: Optional[float] = None, offset_at=_local_utc_offset) -> Optional[bytes]:
+    """The clock-change message for char 7001, as the vendor app sends it on
+    every connect: `12 0d <next change: u32 unix UTC> <UTC offset after it,
+    15-minute steps>`. Lets the watch move its own clock at daylight saving
+    changes. Checked against vendor writes: `120d9054dd6a00` (25 Oct 2026
+    01:00 UTC, then +0) and `120d905ba86b04` (28 Mar 2027 01:00 UTC, then
+    +1h). None if the timezone has no clock changes (vendor behaviour there
+    is unknown, so nothing is sent)."""
+    change = next_utc_offset_change(now, offset_at)
+    if change is None:
+        return None
+    when, offset = change
+    return bytes([0x12, 0x0D]) + struct.pack('<I', when) + bytes([(offset // 900) & 0xFF])
 
 
 def _decode_device_time(buf: bytes) -> Optional[dict]:
@@ -1042,7 +1243,28 @@ class ShockDevice:
         self.client = BleakClient(target, timeout=20.0)
         await self.client.connect()
         print(f"Connected: {self.client.is_connected}")
+        if self.client.is_connected:
+            await self.sync_clock()
         return self.client.is_connected
+
+    async def sync_clock(self) -> bool:
+        """Set the watch's clock to this computer's local time, and tell it
+        when the next daylight saving change is (see encode_dst_info).
+
+        Done on every connect, like the vendor app. The watch keeps its own
+        clock for alarms; if it's wrong (e.g. after the battery ran flat)
+        alarms ring at the wrong time or not at all, and only the vendor app
+        used to correct it.
+        """
+        try:
+            await self.client.write_gatt_char(CHAR_TIME, encode_device_time(), response=True)
+            dst = encode_dst_info()
+            if dst:
+                await self.client.write_gatt_char(CHAR_BUTTON_CONFIG, dst, response=True)
+            return True
+        except Exception as e:
+            print(f"(couldn't set the watch clock: {e})")
+            return False
 
     async def disconnect(self):
         """Disconnect from device"""
@@ -1050,44 +1272,25 @@ class ShockDevice:
             await self.client.disconnect()
             print("Disconnected")
 
-    # Gap between writes when count > 1. Small enough to feel like a
-    # connected burst, large enough that the buzzes are distinct.
-    _BURST_GAP_S = 0.2
-
-    async def vibrate(self, intensity=100, count=1, on_time=22, off_time=22,
-                      gap_s: float = _BURST_GAP_S):
+    async def vibrate(self, intensity=100, count=1, on_time=22, off_time=22):
         """
-        Trigger one or more vibration pulses.
+        Vibrate `count` times (1-7). The watch spaces the pulses itself.
 
         Args:
-            intensity: 0-100 (percent) — actually honoured by the watch.
-            count: number of pulses (1-255). Implemented client-side as a
-                loop of single-shot commands, because the watch firmware
-                ignores the count byte the protocol claims to expose
-                (verified May 2026 — see CLAUDE.md Action Commands).
-            on_time, off_time: kept for back-compat, sent but ignored by
-                the watch.
-            gap_s: pause between pulses when count > 1.
+            intensity: 0-100 (percent).
+            count: 1-7, carried in the low 3 bits of byte 0 (see
+                encode_instant_action).
+            on_time, off_time: sent for byte-compatibility; the watch
+                ignores them.
         """
-        for i in range(count):
-            if i > 0:
-                await asyncio.sleep(gap_s)
-            data = bytes([TRIGGER_ENABLED, 1, intensity, on_time, off_time])
-            await self.client.write_gatt_char(CHAR_VIBE, data)
+        data = encode_instant_action(intensity, count, on_time, off_time)
+        await self.client.write_gatt_char(CHAR_VIBE, data)
         print(f"Vibrate: intensity={intensity}%, count={count}")
 
-    async def beep(self, intensity=80, count=1, on_time=22, off_time=22,
-                   gap_s: float = _BURST_GAP_S):
-        """
-        Trigger one or more beeps. Same protocol caveat as [vibrate] —
-        count is implemented client-side as a loop because the watch
-        firmware ignores the count byte.
-        """
-        for i in range(count):
-            if i > 0:
-                await asyncio.sleep(gap_s)
-            data = bytes([TRIGGER_ENABLED, 1, intensity, on_time, off_time])
-            await self.client.write_gatt_char(CHAR_BEEP, data)
+    async def beep(self, intensity=80, count=1, on_time=22, off_time=22):
+        """Beep `count` times (1-7). Same format as [vibrate]."""
+        data = encode_instant_action(intensity, count, on_time, off_time)
+        await self.client.write_gatt_char(CHAR_BEEP, data)
         print(f"Beep: intensity={intensity}%, count={count}")
 
     async def zap(self, intensity=50):
@@ -1183,6 +1386,60 @@ class ShockDevice:
             print(f"Button bind failed: {e}")
             return False
 
+    async def _ask_button_char(self, payload: bytes, done, timeout: float = 3.0) -> List[bytes]:
+        """Write `payload` to char 7001 and collect its notifications until
+        done(list_so_far) is true or `timeout` passes."""
+        got: List[bytes] = []
+        finished = asyncio.Event()
+
+        def on_notify(_, d):
+            got.append(bytes(d))
+            if done(got):
+                finished.set()
+
+        await self.client.start_notify(CHAR_BUTTON_CONFIG, on_notify)
+        try:
+            await self.client.write_gatt_char(CHAR_BUTTON_CONFIG, payload, response=True)
+            try:
+                await asyncio.wait_for(finished.wait(), timeout)
+            except asyncio.TimeoutError:
+                pass
+        finally:
+            await self.client.stop_notify(CHAR_BUTTON_CONFIG)
+        return got
+
+    async def listen_buttons(self, on_press) -> None:
+        """Call on_press(slot_name_or_None, raw_bytes) for every button press
+        until the connection drops. slot_name is None for press events we
+        don't recognise (raw bytes are passed so they can be reported)."""
+        def cb(_, d):
+            d = bytes(d)
+            if len(d) == 2 and d[0] == 0x05:
+                on_press(parse_button_press(d), d)
+        await self.client.start_notify(CHAR_LIVE_EVENTS, cb)
+        try:
+            while self.client.is_connected:
+                await asyncio.sleep(2)
+        finally:
+            if self.client.is_connected:
+                await self.client.stop_notify(CHAR_LIVE_EVENTS)
+
+    async def read_buttons(self) -> Dict[int, ButtonBinding]:
+        """Read all 6 button bindings from the watch. Returns {slot_id: binding};
+        slots the watch didn't report are missing."""
+        def slots(got):
+            return {r[0]: r[1] for r in map(parse_button_binding, got) if r}
+        got = await self._ask_button_char(bytes([0x01, 0x01]),
+                                          lambda g: len(slots(g)) >= len(BUTTON_SLOT_NAMES))
+        return slots(got)
+
+    async def read_tns_config(self, mode: int) -> Optional[TnsConfig]:
+        """Read the Timer (TnsMode.TIMER) or Stopwatch config stored on the
+        watch. None if it didn't answer."""
+        got = await self._ask_button_char(bytes([0x10, mode]),
+                                          lambda g: parse_tns_reply(b''.join(g)) is not None)
+        return parse_tns_reply(b''.join(got))
+
     async def set_tns_config(self, config: TnsConfig) -> bool:
         """Write a Timer/Stopwatch configuration to the watch.
 
@@ -1194,18 +1451,7 @@ class ShockDevice:
         payload = build_tns_config(config)
         try:
             await self.client.write_gatt_char(CHAR_BUTTON_CONFIG, payload, response=True)
-            mode_name = "Timer" if config.mode == TnsMode.TIMER else "Stopwatch"
-            iv_summary = ", ".join(
-                f"{['?', 'vibe', 'beep', 'zap'][iv.stim] if 0 <= iv.stim <= 3 else '?'}"
-                f" {iv.intensity}% every {iv.every_seconds}s"
-                for iv in config.intervals
-            ) or "(no intervals)"
-            duration_str = (
-                f" for {config.duration_seconds}s" if config.mode == TnsMode.TIMER
-                                                     and config.duration_seconds > 0
-                else ""
-            )
-            print(f"{mode_name}{duration_str}: {iv_summary}")
+            print(format_tns_config(config))
             return True
         except Exception as e:
             print(f"Timer/Stopwatch config failed: {e}")
@@ -1891,7 +2137,7 @@ ACTIONS:
 COMMON OPTIONS:
     -a, --address <addr>    BLE device address (auto-detect if omitted)
     -i, --intensity <0-100> Action intensity (default: 50)
-    -c, --count <n>         Pulse count for vibe/beep (default: 1)
+    -c, --count <1-7>       Pulse count for vibe/beep (default: 1)
 
 EXAMPLES:
 
@@ -2053,6 +2299,43 @@ async def _print_debug_report(device: "ShockDevice", censor: bool = False) -> No
     print("# end of report")
 
 
+async def _listen_buttons_cli(device: "ShockDevice", on: List[List[str]]) -> None:
+    """`button --listen`: report presses, run --on commands, and reconnect
+    (15 s, then backing off to 5 min) whenever the watch drops."""
+    commands = {}
+    for slot, cmd in on:
+        slot_id = BUTTON_SLOTS.get(slot.lower())
+        if slot_id is None:
+            print(f"Unknown slot '{slot}'. Use one of: {', '.join(sorted(set(BUTTON_SLOTS)))}")
+            return
+        commands[BUTTON_SLOT_NAMES[slot_id]] = cmd
+
+    def on_press(name, raw):
+        stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        if name is None:
+            print(f"{stamp}  unknown press {raw.hex()}", flush=True)
+            return
+        cmd = commands.get(name)
+        print(f"{stamp}  {name}" + (f"  -> {cmd}" if cmd else ""), flush=True)
+        if cmd:
+            subprocess.Popen(cmd, shell=True)
+
+    print("Listening for button presses (Ctrl-C to stop). Tip: bind the slots "
+          "you use here to 'disabled' so the watch doesn't also buzz or zap.", flush=True)
+    wait = 15
+    try:
+        while True:
+            if device.client and device.client.is_connected:
+                wait = 15
+                await device.listen_buttons(on_press)
+                print("Watch disconnected, reconnecting...", flush=True)
+            await asyncio.sleep(wait)
+            if not await device.connect():
+                wait = min(wait * 2, 300)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+
+
 async def main():
     parser = argparse.ArgumentParser(
         description="LibreShock - BLE Shock Device Controller",
@@ -2070,7 +2353,7 @@ async def main():
     parser.add_argument("-i", "--intensity", type=int, default=50,
                         help="Intensity 0-100 (default: 50)")
     parser.add_argument("-c", "--count", type=int, default=1,
-                        help="Pulse count for vibe/beep (default: 1)")
+                        help="Pulse count for vibe/beep, 1-7 (default: 1)")
 
     # Alarm options
     parser.add_argument("-t", "--time", type=str, action="append",
@@ -2090,7 +2373,8 @@ async def main():
                              "soonest (next to ring first), newest (last added first) "
                              "or watch (as stored on the watch)")
     parser.add_argument("-l", "--list", action="store_true",
-                        help="List current alarms")
+                        help="List current alarms (alarm), button bindings (button) "
+                             "or the stored timer/stopwatch config")
     parser.add_argument("--restore", action="store_true",
                         help="With 'alarm': re-send the last alarm list LibreShock saved to "
                              "this watch. Use it if another app replaced your alarms, or if "
@@ -2171,6 +2455,14 @@ async def main():
                         choices=list(BUTTON_ACTIONS),
                         help="Action to bind to the slot")
 
+    parser.add_argument("--listen", action="store_true",
+                        help="With 'button': print every button press (and run --on "
+                             "commands) until Ctrl-C. Reconnects if the watch drops.")
+    parser.add_argument("--on", nargs=2, action="append", metavar=("SLOT", "CMD"),
+                        help="With 'button --listen': run shell command CMD when SLOT "
+                             "is pressed, e.g. --on mid-long 'playerctl play-pause'. "
+                             "Repeatable.")
+
     # Debug-report options
     parser.add_argument("--censor", action="store_true",
                         help="With 'debug': redact identifying info (BLE MAC, "
@@ -2215,6 +2507,10 @@ async def main():
             bar = '#' * round(pct / 5)
             print(f"  {day if day != prev_day else '':10s} {dt:%H:%M}  {pct:3d}%  {bar}")
             prev_day = day
+        return
+
+    if args.action in ("vibe", "beep") and not 1 <= args.count <= MAX_ACTION_COUNT:
+        print(f"--count must be 1-{MAX_ACTION_COUNT} (the watch's limit)")
         return
 
     device = ShockDevice(args.address)
@@ -2307,6 +2603,17 @@ async def main():
                 print("       python libreshock.py sleep --dump-session <sid>  (raw bytes)")
             else:
                 await device.set_sleep_tracking(requested)
+        elif args.action == "button" and args.listen:
+            await _listen_buttons_cli(device, args.on or [])
+        elif args.action == "button" and (args.list or not (args.slot or args.act)):
+            bindings = await device.read_buttons()
+            if not bindings:
+                print("The watch didn't report its buttons. Wake it and try again.")
+            for slot_id, name in BUTTON_SLOT_NAMES.items():
+                b = bindings.get(slot_id)
+                print(f"  {name:12s} {b.summary() if b else '(no reply)'}")
+            if not args.list:
+                print("\nChange one: python libreshock.py button --slot <slot> --act <action> [-c N] [-i N]")
         elif args.action == "button":
             if not args.slot or not args.act:
                 print("Usage: python libreshock.py button --slot <slot> --act <action> [-c N] [-i N]")
@@ -2341,6 +2648,13 @@ async def main():
                 )
         elif args.action == "debug":
             await _print_debug_report(device, censor=args.censor)
+        elif args.action in ("timer", "stopwatch") and args.list:
+            mode = TnsMode.TIMER if args.action == "timer" else TnsMode.STOPWATCH
+            cfg = await device.read_tns_config(mode)
+            if cfg is None:
+                print("The watch didn't answer. Wake it and try again.")
+            else:
+                print(format_tns_config(cfg))
         elif args.action in ("timer", "stopwatch"):
             stim_map = {
                 "vibe": TnsStim.VIBE, "vibrate": TnsStim.VIBE,

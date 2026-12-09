@@ -23,6 +23,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import uk.hairyfred.libreshock.MainActivity
+import kotlinx.coroutines.delay
+import uk.hairyfred.libreshock.ble.ConnectionState
 import uk.hairyfred.libreshock.ble.NotifyOpcode
 import uk.hairyfred.libreshock.shockDevice
 import uk.hairyfred.libreshock.ui.AlarmNotifier
@@ -42,6 +44,12 @@ import uk.hairyfred.libreshock.ui.AlarmNotifier
  *    [device.alarmEvents] and post a system notification via
  *    [AlarmNotifier] when the watch reports an alarm firing. Survives
  *    the app being swiped away. Off by default.
+ *
+ *  The same toggle ("Run in the background") also keeps the process, and
+ *  so the button phone actions in [uk.hairyfred.libreshock.LibreShockApp],
+ *  alive. While running, the service reconnects to the watch if the
+ *  connection drops ([startReconnector]); otherwise the reconnect logic
+ *  lives in MainActivity and dies with it.
  *
  *  Service starts when EITHER toggle is on; stops when both are off.
  *  Both subsystems share the application-scoped [ShockDevice] so a
@@ -94,6 +102,7 @@ class RemoteApiService : Service() {
     private var server: ApplicationEngine? = null
     private var alarmJob: Job? = null
     private var alarmReceiver: BroadcastReceiver? = null
+    private var reconnectJob: Job? = null
     private lateinit var serviceScope: CoroutineScope
 
     override fun onCreate() {
@@ -105,6 +114,7 @@ class RemoteApiService : Service() {
         val prefs = ApiAuth.prefs(this)
         if (prefs.getBoolean(ApiAuth.PREF_ENABLED, false)) startKtorServer()
         if (prefs.getBoolean(ApiAuth.PREF_BG_ALARMS, false)) startAlarmListener()
+        startReconnector()
         Log.i(TAG, "started — api=${prefs.getBoolean(ApiAuth.PREF_ENABLED, false)} " +
             "bg_alarms=${prefs.getBoolean(ApiAuth.PREF_BG_ALARMS, false)}")
     }
@@ -139,6 +149,37 @@ class RemoteApiService : Service() {
         server = embeddedServer(CIO, host = "0.0.0.0", port = port) {
             installRemoteApiRoutes(this@RemoteApiService, device)
         }.start(wait = false)
+    }
+
+    /** If the watch drops, keep trying to reconnect: 15 s, then doubling to
+     *  every 5 min while it's out of range. Skips while Bluetooth is off
+     *  (MainActivity reconnects when it's turned back on) and after the user
+     *  tapped Disconnect. The 15 s head start lets MainActivity's own
+     *  immediate attempt go first when the app is open. */
+    private fun startReconnector() {
+        val device = shockDevice()
+        val prefs = getSharedPreferences("libreshock", Context.MODE_PRIVATE)
+        val bt = getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter
+        serviceScope.launch {
+            device.connectionState.collect { state ->
+                if (state != ConnectionState.Lost || reconnectJob?.isActive == true) return@collect
+                reconnectJob = serviceScope.launch {
+                    var wait = 15_000L
+                    while (true) {
+                        delay(wait)
+                        val now = device.connectionState.value
+                        if (now is ConnectionState.Connected || now is ConnectionState.Connecting) break
+                        if (prefs.getBoolean("user_disconnected", false)) break
+                        val mac = prefs.getString("last_mac", null) ?: break
+                        if (bt?.isEnabled == true) {
+                            Log.i(TAG, "Reconnecting to the watch in the background")
+                            if (try { device.connectByAddress(mac) } catch (_: Exception) { false }) break
+                        }
+                        wait = (wait * 2).coerceAtMost(300_000L)
+                    }
+                }
+            }
+        }
     }
 
     private fun startAlarmListener() {
@@ -194,9 +235,9 @@ class RemoteApiService : Service() {
         val api = prefs.getBoolean(ApiAuth.PREF_ENABLED, false)
         val bg = prefs.getBoolean(ApiAuth.PREF_BG_ALARMS, false)
         val text = when {
-            api && bg -> "Remote API + background alarm notifications"
+            api && bg -> "Remote API + keeping the watch connected"
             api -> "Remote API server running"
-            bg -> "Listening for alarm-fire notifications"
+            bg -> "Keeping the watch connected for alarms and buttons"
             else -> "Background — tap to open"
         }
         val tapIntent = PendingIntent.getActivity(

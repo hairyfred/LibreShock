@@ -57,6 +57,13 @@ The **trigger mechanism** is the `0x80` bit in the first byte:
 - `0x01` = enabled (config only, no action)
 - `0x81` = enabled + trigger (`0x80 | 0x01`) - **EXECUTES THE ACTION**
 
+For vibrate and beep, the low 3 bits of that byte are the **pulse count**
+(1-7): `0x81` = 1 pulse ... `0x87` = 7, spaced by the watch. Verified on
+hardware Dec 9 2026: `0x82` → 2, `0x83` → 3, `0x85` → 5, `0x87` → 7, and
+`0x8a` → 2 (bit `0x08` isn't part of the count; its meaning is unknown).
+The vendor app sends `82 0c 64 16 16` after every button save: a 2-pulse
+confirmation buzz. `encode_instant_action` / `encodeInstantAction`.
+
 ### Service UUID
 `156e1000-a300-4fea-897b-86f698d74461` - Action Settings
 
@@ -64,22 +71,19 @@ The **trigger mechanism** is the `0x80` bit in the first byte:
 
 | Action | Characteristic UUID | Command Format | Example |
 |--------|---------------------|----------------|---------|
-| **Vibrate** | `00001001-0000-1000-8000-00805f9b34fb` | `[0x81, count, intensity, on_time, off_time]` | `[0x81, 3, 100, 22, 22]` |
-| **Beep** | `00001002-0000-1000-8000-00805f9b34fb` | `[0x81, count, intensity, on_time, off_time]` | `[0x81, 3, 80, 22, 22]` |
+| **Vibrate** | `00001001-0000-1000-8000-00805f9b34fb` | `[0x80\|count, 1, intensity, on_time, off_time]` | `[0x83, 1, 100, 22, 22]` (3 pulses) |
+| **Beep** | `00001002-0000-1000-8000-00805f9b34fb` | `[0x80\|count, 1, intensity, on_time, off_time]` | `[0x82, 1, 80, 22, 22]` (2 beeps) |
 | **Zap** | `00001003-0000-1000-8000-00805f9b34fb` | `[0x81, intensity]` | `[0x81, 70]` |
 | **LED** | `00001004-0000-1000-8000-00805f9b34fb` | `[0x81, ?, intensity, ?, ?]` | TBD |
 
 ### Parameter Ranges
 - **intensity**: 0-100 (percent) — actually honoured by the watch.
-- **count / on_time / off_time**: **ignored**. The original RE assumed
-  these bytes controlled pulse count and per-pulse timing, but
-  empirical testing (May 2026) shows the watch fires a single fixed-
-  length action regardless of these bytes' values. We still write the
-  defaults (`count=1, on=22, off=22`) for byte-compatibility with the
-  shape vendor firmware expects, but callers wanting multiple pulses
-  must fire the command N times with their own pacing. If the alarm
-  block format is needed (which DOES honour count/intervals) use
-  `set_alarms` instead of the instant-action path.
+- **count**: 1-7, in the low 3 bits of byte 0 (see "Key Discovery").
+- **byte 1 / on_time / off_time**: **ignored**. The original RE assumed
+  byte 1 was the pulse count and the last two bytes the timing; May 2026
+  testing showed the watch ignores them, which is why counts were sent as
+  a loop of single commands until the real count field was found (Dec
+  2026). We still write `1, 22, 22` for byte-compatibility.
 
 ### Reading Config (without triggering)
 Reading characteristics returns current settings with `0x01` prefix (enabled, not triggered):
@@ -127,7 +131,7 @@ python libreshock.py alarm --add 9:00 --days weekends
 |--------|-------------|---------|
 | `-a, --address` | BLE device address | Auto-detect |
 | `-i, --intensity` | Action intensity 0-100 | 50 |
-| `-c, --count` | Pulse count for vibe/beep | 1 |
+| `-c, --count` | Pulse count for vibe/beep (1-7) | 1 |
 
 #### Alarm Options
 | Option | Description | Default |
@@ -265,7 +269,21 @@ On every connect the vendor app writes:
   (BST ends); Nov 2026 sends `2027-03-28, 04` (BST starts, +1h). It's
   timezone/DST info, not an auth token.
 
-LibreShock doesn't send these (not needed for alarms, see above).
+**LibreShock sends both on every connect** (since v0.2.7: `sync_clock`
+in libreshock.py, `ShockDevice.syncClock` on Android). Not needed for
+alarm *reads*, but the watch rings alarms off its own clock: after its
+battery ran flat (Dec 2026) the clock sat at Nov 30 18:57 for 9 days and
+two mornings' alarms never rang, because only the vendor app used to set
+it. Formats, verified byte-exact against vendor writes and a readback:
+- **Clock (char 1005):** `[sec, min, hour, day, weekday, month,
+  year-2000, utc_offset]` — BCD local time, weekday 0=Sunday, utc_offset
+  in 15-min steps (`encode_device_time` / `encodeDeviceTime`).
+  `0310111700052604` = Sun 17 May 2026 11:10:03 BST;
+  `2057183001112600` = Mon 30 Nov 2026 18:57:20 GMT.
+- **Clock change (char 7001):** `12 0d <next change u32 unix UTC>
+  <offset after, 15-min steps>` (`encode_dst_info` / `encodeDstInfo`);
+  not sent if the timezone has no clock changes (vendor behaviour there
+  unknown).
 
 ### Local alarm backup and restore prompts
 
@@ -448,7 +466,7 @@ actions. Verified via service enumeration (`scripts/dump_services.py`):
 | 1002 | write, read | Beep |
 | 1003 | write, read, notify | Zap |
 | 1004 | write, read | LED |
-| 1005 | write, read | **Device clock** — 8-byte BCD: `[ss, mm, HH, DD, 00, MM, YY, dow]` |
+| 1005 | write, read | **Device clock** — `[ss, mm, HH, DD, weekday, MM, YY, utc_offset_15min]` (see "Vendor connect sequence") |
 | 1006 | write, read | Unknown (4 bytes) |
 | 1007 | write, read | Unknown (4 bytes; alarm counter?) |
 | 1008 | write, read | Unknown (8 bytes) |
@@ -463,8 +481,22 @@ actions. Verified via service enumeration (`scripts/dump_services.py`):
 | Char | Properties | Notes |
 |------|------------|-------|
 | 2001 | read, notify | Time |
-| 2002 | write, notify | Events |
+| 2002 | write, notify | Events: **live button presses** (below) + a status record every ~3 s while subscribed |
 | 2003 | read, write, notify | Timers |
+| 2004 | read, notify | "BC": button-press counter (no slot info) |
+
+#### Button presses (char 2002)
+
+Every physical press is notified on 2002 as `05 <button><press>`, whatever
+the slot is bound to on the watch, including `disabled`. button nibble:
+`1` top, `2` middle, `4` lower; press nibble: `1` quick, `3` long.
+Verified Dec 9 2026: `0523` middle long, `0543` lower long, `0511` top
+quick, `0541` lower quick. While 2002 is subscribed the watch also sends
+an 11-byte `02 ...` status record every ~3 s, so the Android app only
+subscribes while some button has a phone action. `parse_button_press` /
+`parseButtonPress`. Uses: Android "phone actions" (media keys / volume,
+`ui/PhoneActions.kt`, handled in `LibreShockApp` so it works from the
+background service) and CLI `button --listen --on SLOT CMD`.
 
 ### Service 156e5000 - Action Control
 | Char | Properties | Notes |
@@ -504,6 +536,15 @@ toggle. Payload sent to char 7001: `[0x02, slot, action_class, ...params]`.
 | `0xff` | Disabled | (no params) |
 
 Where `count` is 1-15 packed into the low nibble of the byte OR'd with `0x40`.
+
+**Reading the bindings:** write `01 01` to char 7001 with notifications on.
+The watch sends one notification per slot, `01 <slot> <action_class>
+<params>`, in the same layout as the write. Verified Dec 9 2026:
+`010101410c641616` (top short: vibe x1 100%), `010203014f` (mid short: zap
+79%), `0105ff` (disabled). Zap's count byte reads back without the `0x40`
+(`01`), so decode only the low nibble. `parse_button_binding` /
+`parseButtonBinding`; CLI `button --list`, and the app's Buttons screen
+reads them on open.
 
 ### Timer & Stopwatch (same char 7001, opcode 0x22)
 
@@ -553,6 +594,14 @@ a Beep-every-10s together, but not Zap-every-5s + Beep-every-5s.
 Verified byte-exact in `scripts/verify_combos.py` and
 `TimerStopwatchTest.kt` against 5 isolated captures (0%/100% intensity
 extremes, vibe/beep/zap stim classes, both modes).
+
+**Reading the stored config:** write `10 12` (timer) or `10 13`
+(stopwatch) to char 7001 with notifications on. The reply is `12` + the
+same body as the write + `00`, e.g. `1212f5020100f00403340500` = Timer,
+zap 100% every 5 s; a mode with nothing stored replies just `12 13`.
+Verified Dec 9 2026. `parse_tns_reply` / `parseTnsReply`; CLI
+`timer --list` / `stopwatch --list`, and the app's Timer & Stopwatch
+screen loads it on open.
 
 ### Hand-raise detection (service 156e1000, char 1006)
 
@@ -738,6 +787,8 @@ app/src/test/java/.../ble/AlarmProtocolTest.kt   # Byte-exact tests vs captures
 - **Device info** screen: reads BLE name, manufacturer, model, serial, firmware/hardware revisions, timezone, device clock (mirrors the vendor app's Device Info screen)
 - **Battery usage** screen: current %, "last charged" approximation, line graph of the last 14 days. `BatteryHistory` (`battery_history.csv` in app storage) records a reading only if it's the first, the level moved ≥ 2% (the watch's reading flickers by 1%), or 10 min passed; readings older than 14 days are deleted on the next save. CLI parity: `record_battery_sample` / `load_battery_history` (`~/.config/libreshock/battery-<mac>.csv`, `battery --history`). **The watch keeps no battery history of its own**: checked Dec 6 2026 against 7 months of phone-logged readings, neither the sleep stream's 30-min ticks nor any event-log record tracks the level (the one 0.92 correlation, record `0x1a`, is alarm stimulus settings), so history only covers times LibreShock read the battery
 - **Live battery %** inline with the connection status, e.g. "Connected to Pavlok-3-XXXX  •  Battery 26%". Updates in real time via watch battery notifications (CCCD subscription on `0x2A19`). Below 10% (`LOW_BATTERY_PERCENT`) just the "Battery X%" part turns bold strong red (`#FF3B30`)
+- **Button phone actions** (Dec 2026): each watch button slot can also send Play/pause, Next, Previous, Volume up/down to the phone (`PhoneActions.kt`, pref `button_phone_action_<SLOT>`), from the live press events on char 2002. Single choice per button by default (a phone action sets the watch side to Disabled); Settings → "Watch and phone actions on one button" (`button_both_actions`) allows both. Assigning one while background mode is off shows a "Keep working in the background?" popup plus a warning card with Turn on
+- **Run in the background** (Settings, pref `bg_alarms_enabled`, formerly "Background alarm notifications"): starts `RemoteApiService`, which keeps the process (alarm listener + button phone actions) alive and reconnects if the watch drops (15 s, backing off to 5 min; skipped while BT is off or after a manual Disconnect)
 - **Bluetooth-off detection**: a `BluetoothAdapter.ACTION_STATE_CHANGED` receiver surfaces a persistent "Bluetooth is off" snackbar with a "Turn on" action that opens the system enable-BT prompt. The snackbar auto-dismisses when BT comes back on.
 - **Auto-reconnect**: when the watch disconnects unexpectedly (Out of range / BT toggled / etc.) the app attempts to reconnect to the last-known MAC. Distinguishes intentional disconnects (user tapped the Disconnect button) from lost connections via an `intentionalDisconnect` flag inside `ShockDevice`. Reconnect kicks in either immediately (BT still on) or when BT comes back on (BT-state receiver).
 - **Debug logging** toggle in Settings: turns on verbose BLE read/write logcat traces via `DebugLog.d(...)` calls inside `ShockDevice.kt`. Off by default; persisted across launches. View via `adb logcat -s ShockDevice`.

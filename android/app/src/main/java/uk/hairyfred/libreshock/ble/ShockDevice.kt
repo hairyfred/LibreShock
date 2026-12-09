@@ -117,6 +117,12 @@ class ShockDevice(private val context: Context) {
         // SleepHistory.kt for the request/response protocol.
         val CHAR_EVENTS: UUID = UUID.fromString("00002009-0000-1000-8000-00805f9b34fb")
 
+        // Live events (char 2002): every button press arrives as `05 xx`
+        // (see parseButtonPress). While subscribed the watch also sends a
+        // small status record every ~3 s, so we only subscribe while a
+        // button has a phone action (buttonEventsWanted).
+        val CHAR_LIVE_EVENTS: UUID = UUID.fromString("00002002-0000-1000-8000-00805f9b34fb")
+
         // Standard Device Information Service (0x180A)
         val CHAR_MANUFACTURER: UUID = UUID.fromString("00002a29-0000-1000-8000-00805f9b34fb")
         val CHAR_MODEL: UUID = UUID.fromString("00002a24-0000-1000-8000-00805f9b34fb")
@@ -168,6 +174,7 @@ class ShockDevice(private val context: Context) {
     private val dataNotifs = Channel<ByteArray>(Channel.UNLIMITED)
     private val ctrlNotifs = Channel<ByteArray>(Channel.UNLIMITED)
     private val eventsNotifs = Channel<ByteArray>(Channel.UNLIMITED)
+    private val buttonNotifs = Channel<ByteArray>(Channel.UNLIMITED)
 
     private val _alarmEvents = MutableSharedFlow<NotifyEvent>(extraBufferCapacity = 16)
     /** Persistent stream of alarm-fire / stop / snooze events from the watch. */
@@ -177,6 +184,22 @@ class ShockDevice(private val context: Context) {
     /** Battery percentage emitted whenever the watch sends a battery notification
      *  or [readBattery] succeeds. Replays the most recent value to new subscribers. */
     val batteryUpdates: SharedFlow<Int> = _batteryUpdates.asSharedFlow()
+
+    private val _buttonPresses = MutableSharedFlow<ButtonSlot>(extraBufferCapacity = 8)
+    /** Physical button presses on the watch, while [setButtonEventsWanted] is on. */
+    val buttonPresses: SharedFlow<ButtonSlot> = _buttonPresses.asSharedFlow()
+
+    /** Whether to listen for button presses; re-applied on every connect. */
+    @Volatile private var buttonEventsWanted = false
+
+    /** Turn button-press listening on/off now and for future connects. */
+    suspend fun setButtonEventsWanted(wanted: Boolean) {
+        if (buttonEventsWanted == wanted) return
+        buttonEventsWanted = wanted
+        if (_connectionState.value is ConnectionState.Connected) {
+            gattMutex.withLock { setNotify(CHAR_LIVE_EVENTS, wanted) }
+        }
+    }
 
     /** Called with (watch MAC, alarms) after every successful [setAlarms],
      *  whichever screen or service saved them. The app uses it to keep its
@@ -237,7 +260,14 @@ class ShockDevice(private val context: Context) {
             g.disconnect()
             return false
         }
-        val notifyOk = gattMutex.withLock { setupNotifications() }
+        val notifyOk = gattMutex.withLock {
+            setupNotifications().also { ok ->
+                if (ok && buttonEventsWanted) setNotify(CHAR_LIVE_EVENTS, true)
+            }
+        }
+        // Set the watch's clock on every connect, like the vendor app. The
+        // watch runs alarms off it; after a flat battery it can be days out.
+        if (notifyOk) syncClock()
         if (notifyOk) _connectionState.value = ConnectionState.Connected
         return notifyOk
     }
@@ -264,11 +294,66 @@ class ShockDevice(private val context: Context) {
 
     val isConnected: Boolean get() = gatt != null
 
+    /** Set the watch's clock to the phone's local time (see [encodeDeviceTime])
+     *  and tell it when the next daylight saving change is ([encodeDstInfo]). */
+    suspend fun syncClock(): Boolean = gattMutex.withLock {
+        val ok = writeChar(CHAR_TIME, encodeDeviceTime())
+        if (!ok) Log.w(TAG, "Couldn't set the watch clock")
+        else DebugLog.d(TAG, "Watch clock set")
+        encodeDstInfo()?.let { dst ->
+            if (writeChar(CHAR_BUTTON_CONFIG, dst)) DebugLog.d(TAG, "Watch DST info set")
+            else Log.w(TAG, "Couldn't send DST info")
+        }
+        ok
+    }
+
     /** Bind one of the 6 hardware-button slots to an action. */
     suspend fun setButton(slot: ButtonSlot, binding: ButtonBinding): Boolean =
         gattMutex.withLock {
             writeChar(CHAR_BUTTON_CONFIG, binding.toPayload(slot))
         }
+
+    /** Write [payload] to char 7001 and collect its notifications until
+     *  [done] is true or [timeoutMs] passes. Subscribes only for the
+     *  duration, like the alarm query. */
+    private suspend fun askButtonChar(
+        payload: ByteArray, timeoutMs: Long = 3_000, done: (List<ByteArray>) -> Boolean,
+    ): List<ByteArray> = gattMutex.withLock {
+        val got = mutableListOf<ByteArray>()
+        if (gatt == null) return@withLock got
+        drain(buttonNotifs)
+        if (!setNotify(CHAR_BUTTON_CONFIG, true)) return@withLock got
+        try {
+            if (writeChar(CHAR_BUTTON_CONFIG, payload)) {
+                withTimeoutOrNull(timeoutMs) {
+                    while (!done(got)) got += buttonNotifs.receive()
+                }
+            }
+        } finally {
+            setNotify(CHAR_BUTTON_CONFIG, false)
+        }
+        got
+    }
+
+    /** Read all 6 button bindings from the watch. Null if it didn't answer;
+     *  slots it didn't report (or that hold a binding we can't decode) are
+     *  missing from the map. Mirrors libreshock.py's read_buttons. */
+    suspend fun readButtons(): Map<ButtonSlot, ButtonBinding>? {
+        fun slots(got: List<ByteArray>) = got.mapNotNull { parseButtonBinding(it) }.toMap()
+        val got = askButtonChar(byteArrayOf(0x01, 0x01)) { g ->
+            g.count { it.size >= 2 && it[0].toInt() == 0x01 } >= ButtonSlot.entries.size
+        }
+        DebugLog.d(TAG, "Button read: " + got.joinToString(" ") { b -> b.joinToString("") { "%02x".format(it) } })
+        return slots(got).takeIf { got.isNotEmpty() }
+    }
+
+    /** Read the Timer or Stopwatch config stored on the watch. Null if it
+     *  didn't answer. Mirrors libreshock.py's read_tns_config. */
+    suspend fun readTnsConfig(mode: TnsMode): TnsConfig? {
+        fun joined(g: List<ByteArray>) = g.fold(ByteArray(0)) { acc, b -> acc + b }
+        val got = askButtonChar(byteArrayOf(0x10, mode.byte.toByte())) { parseTnsReply(joined(it)) != null }
+        return parseTnsReply(joined(got))
+    }
 
     /** Push a Timer or Stopwatch configuration to the watch. Same
      *  characteristic as button rebinding but with the 0x22 opcode that
@@ -548,35 +633,20 @@ class ShockDevice(private val context: Context) {
 
     // ---- Instant actions ----
 
-    // count > 1 is implemented client-side as a loop with [BURST_GAP_MS]
-    // gaps, because the watch firmware ignores the count byte the protocol
-    // claims to expose (verified May 2026 — see CLAUDE.md Action Commands).
-    // onTime/offTime are kept for back-compat but ignored by the watch.
-    private val BURST_GAP_MS = 200L
-
+    // count is 1-7 and the watch spaces the pulses itself (see
+    // encodeInstantAction). onTime/offTime are sent but ignored by the watch.
     suspend fun vibrate(
         intensity: Int = 100, count: Int = 1,
         onTime: Int = 22, offTime: Int = 22,
-    ): Boolean = burstWrite(CHAR_VIBE, count, intensity, onTime, offTime)
+    ): Boolean = gattMutex.withLock {
+        writeChar(CHAR_VIBE, encodeInstantAction(intensity, count, onTime, offTime))
+    }
 
     suspend fun beep(
         intensity: Int = 80, count: Int = 1,
         onTime: Int = 22, offTime: Int = 22,
-    ): Boolean = burstWrite(CHAR_BEEP, count, intensity, onTime, offTime)
-
-    private suspend fun burstWrite(
-        char: UUID, count: Int, intensity: Int, onTime: Int, offTime: Int,
     ): Boolean = gattMutex.withLock {
-        var ok = true
-        repeat(count) { i ->
-            if (i > 0) kotlinx.coroutines.delay(BURST_GAP_MS)
-            val payload = byteArrayOf(
-                TRIGGER_ENABLED, 1.toByte(), intensity.toByte(),
-                onTime.toByte(), offTime.toByte(),
-            )
-            if (!writeChar(char, payload)) { ok = false; return@repeat }
-        }
-        ok
+        writeChar(CHAR_BEEP, encodeInstantAction(intensity, count, onTime, offTime))
     }
 
     suspend fun zap(intensity: Int = 50): Boolean =
@@ -888,6 +958,8 @@ class ShockDevice(private val context: Context) {
             CHAR_DATA -> dataNotifs.trySend(value)
             CHAR_CTRL -> ctrlNotifs.trySend(value)
             CHAR_EVENTS -> eventsNotifs.trySend(value)
+            CHAR_BUTTON_CONFIG -> buttonNotifs.trySend(value)
+            CHAR_LIVE_EVENTS -> parseButtonPress(value)?.let { _buttonPresses.tryEmit(it) }
             CHAR_NOTIFY -> parseNotifyEvent(value)?.let { _alarmEvents.tryEmit(it) }
             CHAR_BATTERY -> value.firstOrNull()?.let {
                 _batteryUpdates.tryEmit(it.toInt() and 0xFF)

@@ -103,6 +103,7 @@ import uk.hairyfred.libreshock.ui.celebrationParties
 import nl.dionsegijn.konfetti.core.Party
 import uk.hairyfred.libreshock.ui.BatteryUsageScreen
 import uk.hairyfred.libreshock.ui.ButtonsScreen
+import uk.hairyfred.libreshock.ui.PREF_BUTTON_BOTH_ACTIONS
 import uk.hairyfred.libreshock.ui.DeviceInfoScreen
 import uk.hairyfred.libreshock.ui.HandRaiseScreen
 import uk.hairyfred.libreshock.ble.SleepNight
@@ -1283,6 +1284,7 @@ private fun SettingsScreen(
     var updateStatus by remember { mutableStateOf<String?>(null) }
     var updateNeedsAppSettings by remember { mutableStateOf(false) }
     var debugLogging by remember { mutableStateOf(prefs.getBoolean("debug_logging", false)) }
+    var bothButtonActions by remember { mutableStateOf(prefs.getBoolean(PREF_BUTTON_BOTH_ACTIONS, false)) }
     var confetti by remember { mutableStateOf(prefs.getBoolean("confetti_enabled", false)) }
     var puzzleMemory by remember { mutableStateOf(prefs.getBoolean("puzzle_memory_enabled", true)) }
     var puzzleEquation by remember { mutableStateOf(prefs.getBoolean("puzzle_equation_enabled", true)) }
@@ -1348,13 +1350,14 @@ private fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text("Background alarm notifications",
+                    Text("Run in the background",
                         style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Keep the BLE alarm-fire listener running while the " +
-                            "app is closed, so the system notification still " +
-                            "appears when the watch's alarm goes off. Adds a " +
-                            "persistent notification icon. Off by default.",
+                        "Keep the watch connected while the app is closed, so " +
+                            "alarm notifications and button phone actions " +
+                            "(play/pause etc.) keep working, and reconnect if " +
+                            "the watch drops. Adds a silent notification. Off " +
+                            "by default.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -1590,6 +1593,18 @@ private fun SettingsScreen(
                 }
             }
         }
+
+        SettingRow(
+            label = "Watch and phone actions on one button",
+            description = "Advanced. Lets one button press do something on the watch " +
+                "and on your phone at once (e.g. vibrate and pause music). Off: each " +
+                "button does one or the other.",
+            checked = bothButtonActions,
+            onCheckedChange = {
+                bothButtonActions = it
+                prefs.edit { putBoolean(PREF_BUTTON_BOTH_ACTIONS, it) }
+            },
+        )
 
         SettingRow(
             label = "Enable debug logging",

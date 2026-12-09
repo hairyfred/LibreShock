@@ -369,8 +369,9 @@ fun AlarmsScreen(
                     Slider(
                         value = minutesApart,
                         onValueChange = { minutesApart = kotlin.math.round(it) },
+                        // No steps: 58 tick marks render as a dotted smear.
+                        // onValueChange already rounds to whole minutes.
                         valueRange = 1f..60f,
-                        steps = 58,
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
@@ -1058,7 +1059,7 @@ private fun GuarantorRow(guarantor: Guarantor, selected: Boolean, onClick: () ->
                     Guarantor.NONE -> "Stop the alarm with a single tap"
                     Guarantor.JUMPING_JACKS -> "Watch counts your jumps before the alarm stops"
                     Guarantor.QR_CODE -> "Scan a printed QR code in the LibreShock app to stop the alarm"
-                    Guarantor.PUZZLE -> "Vendor-app only for now — stop via the watch or the vendor app"
+                    Guarantor.PUZZLE -> "Solve a memory or maths puzzle in the LibreShock app to stop the alarm"
                 },
                 style = MaterialTheme.typography.bodySmall,
             )

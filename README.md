@@ -43,7 +43,8 @@ Two interfaces:
 | Vibrate / beep / zap, intensity in 10% steps | ✓ | ✓ |
 | Timer & Stopwatch with repeating vibe / beep / zap intervals | ✓ | ✓ |
 | Hand-raise detection (vibe / beep / zap / countdown) | ✓ | ✓ |
-| Rebind the watch's 3 buttons (short + long press) | ✓ | ✓ |
+| See and rebind the watch's 3 buttons (short + long press) | ✓ | ✓ |
+| Use watch buttons to control your phone/PC (play/pause, next track, volume; CLI: any command) | ✓ | ✓ |
 
 ### Wake-up features
 
@@ -70,6 +71,7 @@ minutes. Times the watch wasn't worn (e.g. charging) are skipped.
 
 | Feature | App | CLI |
 |---|:-:|:-:|
+| Keeps the watch's clock right, incl. summer/winter time changes | ✓ | ✓ |
 | Battery level | ✓ | ✓ |
 | Device info: model, serial, firmware, clock, timezone | ✓ | ✓ |
 | Debug report for bug reports (includes the watch's event log) | ✓ | ✓ |
@@ -155,8 +157,10 @@ Full command reference: **[docs/CLI.md](docs/CLI.md)**.
 | Main | Alarms | Edit alarm |
 |------|--------|------------|
 | ![Main screen](docs/images/main.png) | ![Alarms list](docs/images/alarms.png) | ![Edit alarm](docs/images/edit-alarm.png) |
-| **Wake-up features** | **Hand raise** | **Sleep history** |
-| ![Wake-up features](docs/images/edit-alarm-features.png) | ![Hand raise](docs/images/hand-raise.png) | ![Sleep history](docs/images/sleep-history.png) |
+| **Wake-up features** | **Duplicate into a series** | **Hand raise** |
+| ![Wake-up features](docs/images/edit-alarm-features.png) | ![Duplicate an alarm into a series](docs/images/duplicate.png) | ![Hand raise](docs/images/hand-raise.png) |
+| **Sleep history** | **Battery usage** | **Buttons** |
+| ![Sleep history](docs/images/sleep-history.png) | ![Battery usage](docs/images/battery.png) | ![Buttons, incl. phone actions](docs/images/buttons.png) |
 
 Pre-built signed APKs are attached to each release on the
 **[Releases page](https://github.com/hairyfred/LibreShock/releases)** — grab
@@ -184,8 +188,8 @@ back to `ACCESS_FINE_LOCATION` on older Android. `POST_NOTIFICATIONS`
 (Android 13+) for the alarm-firing notification. `INTERNET` is used only
 by two opt-in features: the update check (a plain GET on GitHub's public
 Releases API, nothing about you is sent) and the Remote API server on
-your local network. `FOREGROUND_SERVICE` keeps the Remote API and
-background alarm notifications running when they're switched on.
+your local network. `FOREGROUND_SERVICE` keeps the Remote API, background alarm
+notifications and button phone actions running when they're switched on.
 `CAMERA` is requested the first time you scan a QR-guarded alarm.
 Bluetooth, location, notification and camera permissions are asked for
 at runtime; `INTERNET` and `FOREGROUND_SERVICE` are granted at install.
@@ -199,11 +203,13 @@ to something actively connected, so the app needs to be running
 you swipe LibreShock away from Recents, the BLE connection drops and
 you'll only get the alarm on the watch itself.
 
-**Opt-in workaround**: `Settings → Background alarm notifications`. Turning
+**Opt-in workaround**: `Settings → Run in the background`. Turning
 this on starts the same foreground service used by the Remote API,
-which keeps the BLE connection alive and the alarm-fire listener
-running even with the app swiped away. The cost is a persistent
-notification icon and some background battery use. Off by default.
+which keeps the BLE connection alive (reconnecting if the watch drops)
+so alarm notifications and button phone actions keep working with the
+app swiped away. The cost is a persistent notification icon and some
+background battery use. Off by default; the Buttons screen offers to
+turn it on when you give a button a phone action.
 
 The system notification posted by the background service is intentionally
 "dumb" — no guarantor-aware text or actions. If the firing alarm has a

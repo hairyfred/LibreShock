@@ -28,6 +28,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +64,25 @@ fun TimerStopwatchScreen(
     var addingInterval by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // What the watch has stored for each mode, read when the screen opens.
+    var stored by remember { mutableStateOf<Map<TnsMode, TnsConfig>>(emptyMap()) }
+    var reading by remember { mutableStateOf(true) }
+
+    fun show(m: TnsMode) {
+        mode = m
+        stored[m]?.let { cfg ->
+            if (cfg.durationSeconds >= 5) durationMinutes = cfg.durationSeconds / 60f
+            if (cfg.intervals.isNotEmpty()) intervals = cfg.intervals
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        stored = TnsMode.entries.mapNotNull { m ->
+            try { device.readTnsConfig(m) } catch (_: Exception) { null }?.let { m to it }
+        }.toMap()
+        reading = false
+        show(mode)
+    }
 
     Column(
         modifier = Modifier
@@ -80,12 +100,12 @@ fun TimerStopwatchScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = mode == TnsMode.TIMER,
-                        onClick = { mode = TnsMode.TIMER },
+                        onClick = { show(TnsMode.TIMER) },
                         label = { Text("Timer") },
                     )
                     FilterChip(
                         selected = mode == TnsMode.STOPWATCH,
-                        onClick = { mode = TnsMode.STOPWATCH },
+                        onClick = { show(TnsMode.STOPWATCH) },
                         label = { Text("Stopwatch") },
                     )
                 }
@@ -94,6 +114,15 @@ fun TimerStopwatchScreen(
                     if (mode == TnsMode.TIMER)
                         "Counts down from the configured duration. Fires intervals along the way."
                     else "Counts up from zero. Fires intervals at the configured cadence until you stop it.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    when {
+                        reading -> "Reading the saved settings from the watch..."
+                        stored[mode]?.intervals?.isNotEmpty() == true -> "Showing what's saved on the watch."
+                        stored.containsKey(mode) -> "Nothing saved on the watch for this mode yet."
+                        else -> "Couldn't read the watch's saved settings, showing defaults."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                 )
             }

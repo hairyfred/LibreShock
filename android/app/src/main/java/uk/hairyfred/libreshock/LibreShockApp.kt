@@ -2,8 +2,13 @@ package uk.hairyfred.libreshock
 
 import android.app.Application
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import uk.hairyfred.libreshock.ble.AlarmBackup
 import uk.hairyfred.libreshock.ble.ShockDevice
+import uk.hairyfred.libreshock.ui.PhoneActions
 
 /**
  *  Process-scoped application class. Owns the single [ShockDevice]
@@ -15,6 +20,30 @@ import uk.hairyfred.libreshock.ble.ShockDevice
  *  [Context.shockDevice] below.
  */
 class LibreShockApp : Application() {
+    /** Lives as long as the process: the activity or the background service. */
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private val prefs by lazy { getSharedPreferences("libreshock", Context.MODE_PRIVATE) }
+
+    override fun onCreate() {
+        super.onCreate()
+        // Watch button -> phone action (play/pause etc.). Handled here, not
+        // in an activity, so it keeps working while only the background
+        // service is alive.
+        appScope.launch {
+            device.buttonPresses.collect { slot ->
+                PhoneActions.perform(this@LibreShockApp, PhoneActions.load(prefs, slot))
+            }
+        }
+        updateButtonListening()
+    }
+
+    /** Listen for watch button presses only while some button has a phone
+     *  action: the subscription also brings a status record every ~3 s. */
+    fun updateButtonListening() {
+        appScope.launch { device.setButtonEventsWanted(PhoneActions.anyAssigned(prefs)) }
+    }
+
     /** Local copy of the last alarm list saved to each watch. */
     val alarmBackup: AlarmBackup by lazy {
         AlarmBackup(getSharedPreferences("libreshock", Context.MODE_PRIVATE))

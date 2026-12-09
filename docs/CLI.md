@@ -14,6 +14,11 @@ Pair the device in your OS Bluetooth settings first (Windows: Settings →
 Bluetooth → Add device). The CLI auto-scans for any `Pavlok-*` device on
 each run, so no address needs to be passed.
 
+Every command that connects also sets the watch's clock to your computer's
+time and tells it when the clocks next change for summer/winter time, like
+the vendor app does. The watch rings alarms off its own clock, so this
+keeps alarms on time (for example after the watch battery has run flat).
+
 ## Commands
 
 | Command | What it does |
@@ -29,9 +34,9 @@ each run, so no address needs to be passed.
 | `info` | Show device info (name, model, serial, firmware, clock, timezone) |
 | `sleep` | Enable/disable automatic sleep tracking (`--on` / `--off`) |
 | `handraise` | Configure hand-raise detection (`--on`/`--off`, `--hand`, `--wrist`, `--stim`) |
-| `button` | Rebind one of the 6 hardware-button slots (`--slot`, `--act`) |
-| `timer` | Configure the watch's Timer with a recurring stim interval (`--duration`, `--every`, `--stim`, `-i`) |
-| `stopwatch` | Configure the watch's Stopwatch with a recurring stim interval (`--every`, `--stim`, `-i`) |
+| `button` | Show what each of the 6 hardware-button slots does (`--list`), rebind one (`--slot`, `--act`), or run commands on presses (`--listen --on SLOT CMD`) |
+| `timer` | Show the watch's stored Timer (`--list`), or configure it with a recurring stim interval (`--duration`, `--every`, `--stim`, `-i`) |
+| `stopwatch` | Show the watch's stored Stopwatch (`--list`), or configure it with a recurring stim interval (`--every`, `--stim`, `-i`) |
 | `status` | Show the raw vibe / beep / zap / LED config currently stored on the device |
 | `debug` | Print a debug report (GATT services, characteristic values, battery, device info) for issue reports. Use `--censor` to redact MAC / name suffix / serial. |
 | `help` | Print full help with all options |
@@ -49,10 +54,9 @@ python libreshock.py zap  -i 50         # one zap at 50% intensity
 Common flags:
 
 - `-i, --intensity 0-100` — power level for the action (default 50)
-- `-c, --count N` — number of pulses for vibe / beep (default 1). The
-  watch's instant-action protocol ignores the count byte, so this is
-  implemented client-side as a loop of single-shot commands with a small
-  gap between them.
+- `-c, --count 1-7` — number of pulses for vibe / beep (default 1). Sent
+  as one command; the watch spaces the pulses itself. 7 is the watch's
+  limit.
 - `-a, --address F1:1F:...` — BLE MAC, if you want to skip the scan
 
 ## Alarms
@@ -192,6 +196,12 @@ short-press and a long-press action — six slots total. Any slot can be
 bound to a stimulus or a built-in app toggle.
 
 ```
+# Show what every button does right now (read from the watch)
+python libreshock.py button --list
+#   top-short    vibrate x1 @ 100%
+#   mid-short    zap x1 @ 79%
+#   ...
+
 # Top short press triggers two vibrates
 python libreshock.py button --slot top-short --act vibrate -c 2
 
@@ -211,6 +221,25 @@ python libreshock.py button --slot lower-short --act stopwatch
 python libreshock.py button --slot lower-long --act sleep
 ```
 
+### Use buttons to control your computer
+
+Every press is reported to the connected computer, including on slots set
+to `disabled`. `--listen` prints them and runs a command for each `--on`
+slot until Ctrl-C, reconnecting if the watch drops:
+
+```
+# Middle long press = play/pause, lower long = next track (Linux, playerctl)
+python libreshock.py button --slot mid-long --act disabled
+python libreshock.py button --slot lower-long --act disabled
+python libreshock.py button --listen --on mid-long "playerctl play-pause" \
+    --on lower-long "playerctl next"
+```
+
+Bind the slots you use to `disabled` first so the watch doesn't also
+buzz or zap. Commands run through your shell. Only one device can be
+connected to the watch at a time, so close the app (or turn the phone's
+Bluetooth off) while listening from a computer.
+
 Flags:
 
 - `--slot top-short|top-long|mid-short|mid-long|lower-short|lower-long`
@@ -218,6 +247,9 @@ Flags:
 - `--act vibrate|beep|zap|stopwatch|timer|sleep|disabled`
 - `-c, --count N` — repetition count 1-15 (vibrate / beep / zap only)
 - `-i, --intensity N` — 0-100 (vibrate / beep / zap only)
+- `--list` — show what every slot does now (read from the watch)
+- `--listen` — print each press until Ctrl-C
+- `--on SLOT CMD` — with `--listen`, run CMD when SLOT is pressed (repeatable)
 
 ## Hand-raise detection
 
@@ -312,6 +344,10 @@ The watch has a Timer & Stopwatch screen with one or more recurring
 stim intervals. The CLI lets you configure a single-interval setup:
 
 ```
+# Show what's stored on the watch
+python libreshock.py timer --list        # e.g. "Timer: zap 100% every 5s"
+python libreshock.py stopwatch --list
+
 # 1-minute timer that zaps at 50% every 5 seconds
 python libreshock.py timer --duration 60 --every 5 --stim zap -i 50
 

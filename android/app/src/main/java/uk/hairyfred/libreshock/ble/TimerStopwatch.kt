@@ -65,8 +65,11 @@ fun tnsIntensityToByte(percent: Int): Int {
     return TNS_INTENSITY_MIN + (p * TNS_INTENSITY_RANGE) / 100
 }
 
-/** Inverse of [tnsIntensityToByte]. Returns 0-100. */
+/** Inverse of [tnsIntensityToByte]. Returns 0-100. Several percents share
+ *  each byte, so prefer the 10% step (what the sliders use) that encodes to
+ *  it: 0x2a reads back as 50%, not 48%. Mirrors libreshock.py. */
 fun tnsIntensityFromByte(byteValue: Int): Int {
+    (0..100 step 10).firstOrNull { tnsIntensityToByte(it) == byteValue }?.let { return it }
     val clamped = byteValue.coerceIn(TNS_INTENSITY_MIN, TNS_INTENSITY_MAX)
     // Round up so the parsed percent re-encodes to the same byte.
     return ((clamped - TNS_INTENSITY_MIN) * 100 + TNS_INTENSITY_RANGE - 1) / TNS_INTENSITY_RANGE
@@ -107,4 +110,30 @@ fun buildTnsConfig(config: TnsConfig): ByteArray {
     return byteArrayOf(0x22) +
         byteArrayOf((body.size and 0xFF).toByte(), ((body.size shr 8) and 0xFF).toByte()) +
         body + byteArrayOf(0x00)
+}
+
+/** Decode the watch's reply to a Timer/Stopwatch read (`10 12` / `10 13`
+ *  written to char 7001).
+ *
+ *  The reply is `12` + the same body [buildTnsConfig] writes + `00`, e.g.
+ *  `12 12 f5 02 01 00 f0 04 03 34 05 00` = Timer, zap 100% every 5 s. A mode
+ *  with nothing stored replies just `12 <mode>`. Returns null if the bytes
+ *  aren't a complete reply (more notifications may follow). Mirrors
+ *  libreshock.py's parse_tns_reply. */
+fun parseTnsReply(data: ByteArray): TnsConfig? {
+    val d = data.map { it.toInt() and 0xFF }
+    if (d.size < 2 || d[0] != 0x12) return null
+    val mode = TnsMode.entries.firstOrNull { it.byte == d[1] } ?: return null
+    if (d.size == 2) return TnsConfig(mode = mode)
+    if (d.size < 8 || d.subList(2, 5) != listOf(0xf5, 0x02, 0x01) || d[6] != 0xf0) return null
+    val ivLen = d[7] - 1
+    if (ivLen < 0 || d.size < 8 + ivLen) return null
+    val ivd = d.subList(8, 8 + ivLen)
+    val intervals = mutableListOf<TnsInterval>()
+    for (off in ivd.indices step 4) {  // 3-byte intervals, 00 between them
+        if (off + 3 > ivd.size) return null
+        val stim = TnsStim.entries.firstOrNull { it.byte == ivd[off] } ?: return null
+        intervals += TnsInterval(stim, tnsIntensityFromByte(ivd[off + 1]), ivd[off + 2])
+    }
+    return TnsConfig(mode = mode, durationSeconds = d[5], intervals = intervals)
 }

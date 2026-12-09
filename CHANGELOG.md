@@ -3,6 +3,49 @@
 User-facing changes in each release. The release workflow copies the
 section for a tag (e.g. `## v0.2.3`) to the top of its GitHub Release.
 
+## v0.2.7 (2026-12-09)
+
+### Added
+- **Buttons screen shows what the watch's buttons really do.** It used to
+  show only what LibreShock last set, so buttons set in the vendor app (or
+  never changed) showed as "Disabled". It now reads them from the watch
+  when you open it. CLI: `button --list`.
+- **Use the watch's buttons to control your phone.** Give any button
+  Play / pause, Next track, Previous track, Volume up or Volume down
+  (Buttons screen → tap a button → On your phone). It works with any
+  music or video app. By default a button does either a watch action or a
+  phone action; Settings → "Watch and phone actions on one button" lets
+  one press do both. CLI: `button --listen --on mid-long "playerctl
+  play-pause"` runs any command on your computer.
+- **Background mode reconnects.** Settings → "Run in the background"
+  (previously "Background alarm notifications") now also keeps button
+  phone actions working with the app closed, and reconnects to the watch
+  if the connection drops, instead of silently stopping. The Buttons
+  screen offers to turn it on when you set a phone action.
+- **Timer & Stopwatch screen opens with the watch's saved settings**
+  instead of defaults. CLI: `timer --list` / `stopwatch --list`.
+
+### Changed
+- **Multiple buzzes and beeps are now done by the watch itself.** Asking
+  for 3 vibrations used to send 3 separate commands 0.2 s apart. It now
+  sends one command and the watch spaces them evenly, the same way the
+  vendor app does. The main screen's Vibrate (3 pulses) and Beep (2) buttons
+  use it. CLI: `vibe -c 3` / `beep -c 3` now accept 1-7, the watch's limit.
+
+### Fixed
+- **Puzzle wake-up task described as "vendor-app only".** The alarm editor
+  still said that, though LibreShock has had its own memory and maths
+  puzzles for a while. It now says what it does.
+- **"Minutes apart" slider in Duplicate** showed 60 tiny tick marks that
+  looked like a dotted smear. It's a plain slider now.
+- **Alarms not going off after the watch battery ran flat.** The watch
+  rings alarms off its own clock, and only the vendor app ever set it.
+  After a flat battery the clock was stuck 9 days behind, so alarms rang
+  at the wrong time or not at all. LibreShock (app and CLI) now sets the
+  watch's clock every time it connects, and tells it when the clocks next
+  change for summer/winter time, so it stays right even when your phone
+  isn't connected that night.
+
 ## v0.2.6 (2026-12-06)
 
 ### Added
