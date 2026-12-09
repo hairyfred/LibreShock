@@ -3,6 +3,18 @@
 User-facing changes in each release. The release workflow copies the
 section for a tag (e.g. `## v0.2.3`) to the top of its GitHub Release.
 
+## v0.2.7.1 (2026-12-09)
+
+### Added
+- **Run Tasker tasks from the watch's buttons.** Buttons screen → tap a
+  button → On your phone → **Tasker 1**, **Tasker 2** or **Tasker 3**. In
+  Tasker, make a profile with Event → System → Intent Received and set
+  Action to `uk.hairyfred.libreshock.TASKER_1` (or `_2`, `_3`), then
+  attach any task. Works with MacroDroid and other automation apps that
+  can react to an intent. The button's name is included as `%slot` if you
+  want one task for several buttons. Tip: the watch only counts a press
+  as "long" if you hold it for a couple of seconds.
+
 ## v0.2.7 (2026-12-09)
 
 ### Added

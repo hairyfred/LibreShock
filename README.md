@@ -44,7 +44,7 @@ Two interfaces:
 | Timer & Stopwatch with repeating vibe / beep / zap intervals | ✓ | ✓ |
 | Hand-raise detection (vibe / beep / zap / countdown) | ✓ | ✓ |
 | See and rebind the watch's 3 buttons (short + long press) | ✓ | ✓ |
-| Use watch buttons to control your phone/PC (play/pause, next track, volume; CLI: any command) | ✓ | ✓ |
+| Use watch buttons to control your phone/PC (play/pause, next track, volume, Tasker; CLI: any command) | ✓ | ✓ |
 
 ### Wake-up features
 

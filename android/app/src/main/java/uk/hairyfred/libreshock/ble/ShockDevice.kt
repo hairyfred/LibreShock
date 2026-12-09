@@ -197,7 +197,10 @@ class ShockDevice(private val context: Context) {
         if (buttonEventsWanted == wanted) return
         buttonEventsWanted = wanted
         if (_connectionState.value is ConnectionState.Connected) {
-            gattMutex.withLock { setNotify(CHAR_LIVE_EVENTS, wanted) }
+            val ok = gattMutex.withLock { setNotify(CHAR_LIVE_EVENTS, wanted) }
+            Log.i(TAG, "Button presses: listening=$wanted (subscribe ok=$ok)")
+        } else {
+            Log.i(TAG, "Button presses: listening=$wanted from next connect")
         }
     }
 
@@ -262,7 +265,10 @@ class ShockDevice(private val context: Context) {
         }
         val notifyOk = gattMutex.withLock {
             setupNotifications().also { ok ->
-                if (ok && buttonEventsWanted) setNotify(CHAR_LIVE_EVENTS, true)
+                if (ok && buttonEventsWanted) {
+                    val sub = setNotify(CHAR_LIVE_EVENTS, true)
+                    Log.i(TAG, "Button presses: listening on connect (subscribe ok=$sub)")
+                }
             }
         }
         // Set the watch's clock on every connect, like the vendor app. The
@@ -959,7 +965,12 @@ class ShockDevice(private val context: Context) {
             CHAR_CTRL -> ctrlNotifs.trySend(value)
             CHAR_EVENTS -> eventsNotifs.trySend(value)
             CHAR_BUTTON_CONFIG -> buttonNotifs.trySend(value)
-            CHAR_LIVE_EVENTS -> parseButtonPress(value)?.let { _buttonPresses.tryEmit(it) }
+            CHAR_LIVE_EVENTS -> {
+                if (value.size == 2 && value[0].toInt() == 0x05) {
+                    Log.i(TAG, "Button press event %02x%02x".format(value[0], value[1]))
+                }
+                parseButtonPress(value)?.let { _buttonPresses.tryEmit(it) }
+            }
             CHAR_NOTIFY -> parseNotifyEvent(value)?.let { _alarmEvents.tryEmit(it) }
             CHAR_BATTERY -> value.firstOrNull()?.let {
                 _batteryUpdates.tryEmit(it.toInt() and 0xFF)

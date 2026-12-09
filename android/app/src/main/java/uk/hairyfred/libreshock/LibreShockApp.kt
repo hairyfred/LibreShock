@@ -32,7 +32,7 @@ class LibreShockApp : Application() {
         // service is alive.
         appScope.launch {
             device.buttonPresses.collect { slot ->
-                PhoneActions.perform(this@LibreShockApp, PhoneActions.load(prefs, slot))
+                PhoneActions.perform(this@LibreShockApp, slot, PhoneActions.load(prefs, slot))
             }
         }
         updateButtonListening()

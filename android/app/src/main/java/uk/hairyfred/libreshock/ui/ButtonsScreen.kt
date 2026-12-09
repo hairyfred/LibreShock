@@ -144,7 +144,7 @@ fun ButtonsScreen(
         ButtonCard("Lower Button", ButtonSlot.LOWER_SHORT, ButtonSlot.LOWER_LONG, bindings, phoneActions) { editing = it }
         Text(
             "A button can control your phone instead of the watch: play/pause, " +
-                "next/previous track or volume.",
+                "next/previous track, volume, or run a Tasker task (Tasker 1-3).",
             style = MaterialTheme.typography.bodySmall,
         )
         savingError?.let {
@@ -324,6 +324,14 @@ private fun BindingPickerDialog(
                         RadioButton(selected = phone == a, onClick = { pickPhone(a) })
                         Text(a.displayName, style = MaterialTheme.typography.bodyMedium)
                     }
+                }
+                phone.taskerNumber?.let { n ->
+                    Text(
+                        "In Tasker: Profile → Event → System → Intent Received, Action " +
+                            "${PhoneActions.taskerAction(n)}. Works with MacroDroid and " +
+                            "other automation apps too.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
         },
