@@ -22,7 +22,7 @@ enum class PhoneAction(val displayName: String, val keyCode: Int?) {
     VOLUME_DOWN("Volume down", null),
     /** Broadcast [PhoneActions.taskerAction] for Tasker, MacroDroid,
      *  Automate etc. Three so different buttons can run different tasks.
-     *  CLI equivalent: `button --listen --on SLOT CMD`. */
+     *  CLI equivalent: `button --listen --run SLOT CMD`. */
     TASKER_1("Tasker 1", null),
     TASKER_2("Tasker 2", null),
     TASKER_3("Tasker 3", null);
@@ -34,7 +34,7 @@ enum class PhoneAction(val displayName: String, val keyCode: Int?) {
 }
 
 /** Per-slot phone actions, stored in the app's SharedPreferences.
- *  CLI equivalent: `button --listen --on <slot> <command>`. */
+ *  CLI equivalent: `button --listen --run <slot> <command>`. */
 object PhoneActions {
     private const val TAG = "PhoneActions"
 
@@ -64,7 +64,7 @@ object PhoneActions {
      *  is playing (Spotify, YouTube, ...); no extra permission needed. */
     fun perform(context: Context, slot: ButtonSlot, action: PhoneAction) {
         val audio = context.getSystemService(AudioManager::class.java) ?: return
-        Log.i(TAG, "Button ${slotName(slot)} -> $action")
+        uk.hairyfred.libreshock.ble.EventLog.log("Button ${slotName(slot)} -> $action")
         when (action) {
             PhoneAction.NONE -> {}
             PhoneAction.TASKER_1, PhoneAction.TASKER_2, PhoneAction.TASKER_3 -> {

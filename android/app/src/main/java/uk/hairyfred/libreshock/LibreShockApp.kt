@@ -27,6 +27,13 @@ class LibreShockApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        uk.hairyfred.libreshock.ble.EventLog.init(this)
+        // Set before anything logs: the service can start without the activity.
+        uk.hairyfred.libreshock.ble.DebugLog.enabled = prefs.getBoolean("debug_logging", false)
+        uk.hairyfred.libreshock.ble.EventLog.keepHours = prefs.getInt(
+            uk.hairyfred.libreshock.ble.EventLog.PREF_KEEP_HOURS,
+            uk.hairyfred.libreshock.ble.EventLog.DEFAULT_KEEP_HOURS)
+        uk.hairyfred.libreshock.ble.EventLog.log("App started")
         // Watch button -> phone action (play/pause etc.). Handled here, not
         // in an activity, so it keeps working while only the background
         // service is alive.
@@ -53,7 +60,11 @@ class LibreShockApp : Application() {
         ShockDevice(applicationContext).also { d ->
             // Every successful save, from any screen or the Remote API
             // service, becomes the new backup.
-            d.onAlarmsSaved = { mac, alarms -> alarmBackup.save(mac, alarms) }
+            d.onAlarmsSaved = { mac, alarms ->
+                alarmBackup.save(mac, alarms)
+                uk.hairyfred.libreshock.ui.AlarmSaveWarning.clear(this)
+            }
+            d.onAlarmSaveFailed = { uk.hairyfred.libreshock.ui.AlarmSaveWarning.show(this) }
         }
     }
 }

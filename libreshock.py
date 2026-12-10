@@ -1241,8 +1241,13 @@ class ShockDevice:
         # have one — bleak then uses it directly and the connect succeeds.
         target = self.device if self.device is not None else self.address
         self.client = BleakClient(target, timeout=20.0)
-        await self.client.connect()
+        try:
+            await self.client.connect()
+        except Exception as e:
+            log_event(f"Connect failed: {type(e).__name__}")
+            raise
         print(f"Connected: {self.client.is_connected}")
+        log_event("Connected (CLI)" if self.client.is_connected else "Connect failed")
         if self.client.is_connected:
             await self.sync_clock()
         return self.client.is_connected
@@ -1261,9 +1266,11 @@ class ShockDevice:
             dst = encode_dst_info()
             if dst:
                 await self.client.write_gatt_char(CHAR_BUTTON_CONFIG, dst, response=True)
+            log_event("Clock sync: ok" + (" (with DST)" if dst else ""))
             return True
         except Exception as e:
             print(f"(couldn't set the watch clock: {e})")
+            log_event(f"Clock sync FAILED: {type(e).__name__}")
             return False
 
     async def disconnect(self):
@@ -1271,6 +1278,7 @@ class ShockDevice:
         if self.client and self.client.is_connected:
             await self.client.disconnect()
             print("Disconnected")
+            log_event("Disconnected (CLI)")
 
     async def vibrate(self, intensity=100, count=1, on_time=22, off_time=22):
         """
@@ -1609,6 +1617,7 @@ class ShockDevice:
         """
         await self.client.write_gatt_char(CHAR_CTRL, bytes([0x02, 0x00]), response=True)
         print("Stop sent")
+        log_event("Stop alarm sent")
         return True
 
     async def snooze_alarm(self) -> bool:
@@ -1620,6 +1629,7 @@ class ShockDevice:
         """
         await self.client.write_gatt_char(CHAR_CTRL, bytes([0x03, 0x01]), response=True)
         print("Snooze sent")
+        log_event("Snooze alarm sent")
         return True
 
     async def read_battery(self) -> Optional[int]:
@@ -1707,6 +1717,7 @@ class ShockDevice:
                 last_error = f"{type(e).__name__}: {e}"
                 response = None
             if response in ALARM_SAVE_OK:
+                log_event(f"Alarm save attempt {attempt}: OK, {len(alarms)} alarms, {len(packet)} bytes")
                 save_alarm_backup(self.address, alarms)
                 for i, cfg in enumerate(alarms, start=1):
                     days = ','.join(cfg.weekday_names()) if cfg.weekdays != Weekday.EVERYDAY else "Daily"
@@ -1722,8 +1733,13 @@ class ShockDevice:
             if response is not None:
                 last_error = response.hex()
             print(f"Alarm save attempt {attempt}/{ALARM_SAVE_ATTEMPTS} failed: {last_error}")
+            log_event(f"Alarm save attempt {attempt}/{ALARM_SAVE_ATTEMPTS} FAILED: {last_error}")
             await asyncio.sleep(1.0)
         print(f"Failed to set alarms: {last_error}")
+        log_event("Alarm save FAILED after retries: watch may not ring until re-sent")
+        print("WARNING: the save was cut off, so the watch may now have a half-written "
+              "alarm list and NOT RING. Wake the watch and run:\n"
+              "    python libreshock.py alarm --restore")
         return False
 
     async def _write_alarm_packet(self, packet: bytes, profile: bytes) -> Optional[bytes]:
@@ -1810,9 +1826,11 @@ class ShockDevice:
 
             frame = alarm_reply_frame(bytes(buf))
             if frame is not None:
+                log_event(f"Alarm read attempt {attempt}: OK, {len(frame)} bytes")
                 return frame
             what = "no reply" if not buf else f"incomplete/corrupt reply ({len(buf)} bytes)"
             print(f"Alarm query attempt {attempt}/{ALARM_QUERY_ATTEMPTS}: {what}")
+            log_event(f"Alarm read attempt {attempt}: {what}")
             await asyncio.sleep(0.5)
         raise AlarmReadError(
             "The watch didn't return its alarm list. Try again in a few seconds "
@@ -1854,6 +1872,126 @@ class ShockDevice:
 # (`alarm --restore`). Mirrors the Android app's AlarmBackup.
 ALARM_BACKUP_DIR = os.path.join(
     os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'libreshock')
+
+
+EVENT_LOG_MAX_BYTES = 300_000
+# How long to keep events, in seconds (0 = unlimited); `log --keep` takes any
+# duration like 90s, 30m, 12h, 5d, 2w. The Android app offers a dropdown of
+# common values (EventLog.KEEP_OPTIONS). Default 14 days.
+EVENT_LOG_DEFAULT_KEEP_S = 14 * 86400
+_DURATION_UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800}
+
+
+def parse_duration(text: str) -> int:
+    """'90s' / '30m' / '12h' / '5d' / '2w' -> seconds; 'unlimited' -> 0.
+    Raises ValueError for anything else."""
+    t = text.strip().lower()
+    if t in ('unlimited', 'forever', 'none', '0'):
+        return 0
+    import re
+    m = re.fullmatch(r'(\d+)\s*([smhdw])', t)
+    if not m or int(m.group(1)) == 0:
+        raise ValueError(f"not a duration: {text!r} (use e.g. 90s, 30m, 12h, 5d, 2w or unlimited)")
+    return int(m.group(1)) * _DURATION_UNITS[m.group(2)]
+
+
+def format_duration(seconds: int) -> str:
+    if seconds <= 0:
+        return "unlimited"
+    for unit, size in (('w', 604800), ('d', 86400), ('h', 3600), ('m', 60)):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def _event_log_path() -> str:
+    return os.path.join(ALARM_BACKUP_DIR, 'events.log')
+
+
+def _settings_path() -> str:
+    return os.path.join(ALARM_BACKUP_DIR, 'settings.json')
+
+
+def _load_settings() -> dict:
+    try:
+        with open(_settings_path()) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_setting(key: str, value) -> None:
+    settings = _load_settings()
+    settings[key] = value
+    os.makedirs(ALARM_BACKUP_DIR, exist_ok=True)
+    with open(_settings_path(), 'w') as f:
+        json.dump(settings, f, indent=1)
+
+
+def event_log_enabled() -> bool:
+    """Off by default; `log --log-on` / `--log-off` change it."""
+    return bool(_load_settings().get('event_log', False))
+
+
+def set_event_log_enabled(on: bool) -> None:
+    _save_setting('event_log', on)
+
+
+def event_log_keep_seconds() -> int:
+    """How long events are kept, in seconds; 0 = unlimited. Default 14 days."""
+    try:
+        return int(_load_settings().get('event_log_keep_seconds', EVENT_LOG_DEFAULT_KEEP_S))
+    except (TypeError, ValueError):
+        return EVENT_LOG_DEFAULT_KEEP_S
+
+
+def set_event_log_keep_seconds(seconds: int) -> None:
+    _save_setting('event_log_keep_seconds', seconds)
+
+
+def log_event(message: str) -> None:
+    """Append a timestamped line to ~/.config/libreshock/events.log: connects,
+    clock sync, alarm saves/reads, alarms firing, button presses. Kept for
+    event_log_keep_seconds() and included in `debug`. Mirrors the Android
+    app's EventLog (events.log in app storage). No identifiers are written.
+    Off by default (event_log_enabled), like the app's debug-logging toggle."""
+    if not event_log_enabled():
+        return
+    path = _event_log_path()
+    try:
+        os.makedirs(ALARM_BACKUP_DIR, exist_ok=True)
+        with open(path, 'a') as f:
+            f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {message}\n")
+        if os.path.getsize(path) > EVENT_LOG_MAX_BYTES * 4 // 3:
+            read_event_log()
+    except OSError:
+        pass
+
+
+def read_event_log() -> str:
+    """The event log, oldest first, after dropping lines older than
+    event_log_keep_seconds() and trimming it to EVENT_LOG_MAX_BYTES (neither
+    when unlimited)."""
+    path = _event_log_path()
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return ""
+    keep = event_log_keep_seconds()
+    if keep <= 0:
+        return "".join(l + "\n" for l in lines)
+    cutoff = f"{datetime.datetime.now() - datetime.timedelta(seconds=keep):%Y-%m-%d %H:%M:%S}"
+    lines = [l for l in lines if len(l) < 19 or l[:19] >= cutoff]
+    while lines and sum(len(l) + 1 for l in lines) > EVENT_LOG_MAX_BYTES:
+        lines = lines[len(lines) // 10 + 1:]
+    text = "".join(l + "\n" for l in lines)
+    try:
+        with open(path, 'w') as f:
+            f.write(text)
+    except OSError:
+        pass
+    return text
 
 
 def _alarm_backup_path(address: Optional[str]) -> str:
@@ -2131,6 +2269,8 @@ ACTIONS:
     button    Rebind one of the watch's hardware-button slots (--slot, --act)
     debug     Print a debug report (services, chars, descriptors, device info)
               for use in bug reports. Redirect to a file with `> debug.txt`.
+    log       Show the event log; --log-on / --log-off to keep it (off by default),
+              --keep <90s|30m|12h|5d|2w|unlimited>
     status    Show device configuration
     help      Show this help message
 
@@ -2296,6 +2436,13 @@ async def _print_debug_report(device: "ShockDevice", censor: bool = False) -> No
         for k in range(0, len(log), 32):
             print("  " + log[k:k + 32].hex())
     print()
+    print(f"## LibreShock event log (kept: {format_duration(event_log_keep_seconds())})")
+    events = read_event_log().splitlines()
+    if not events:
+        print("  (empty: turn it on with `python libreshock.py log --log-on`)")
+    for line in events:
+        print("  " + line)
+    print()
     print("# end of report")
 
 
@@ -2317,6 +2464,7 @@ async def _listen_buttons_cli(device: "ShockDevice", on: List[List[str]]) -> Non
             return
         cmd = commands.get(name)
         print(f"{stamp}  {name}" + (f"  -> {cmd}" if cmd else ""), flush=True)
+        log_event(f"Button {name}" + (" -> ran command" if cmd else ""))
         if cmd:
             subprocess.Popen(cmd, shell=True)
 
@@ -2344,7 +2492,7 @@ async def main():
     parser.add_argument("action", nargs='?', default="help",
                         choices=["vibe", "beep", "zap", "led", "alarm", "stop", "snooze",
                                  "battery", "info", "sleep", "handraise", "button",
-                                 "timer", "stopwatch", "debug", "status", "help"],
+                                 "timer", "stopwatch", "debug", "status", "log", "help"],
                         help="Action to perform")
 
     # Common options
@@ -2455,12 +2603,19 @@ async def main():
                         choices=list(BUTTON_ACTIONS),
                         help="Action to bind to the slot")
 
+    parser.add_argument("--log-on", action="store_true",
+                        help="With 'log': start keeping the 14-day event log (off by default)")
+    parser.add_argument("--log-off", action="store_true",
+                        help="With 'log': stop keeping the event log")
+    parser.add_argument("--keep", type=str, metavar="DURATION",
+                        help="With 'log': how long to keep events, e.g. 90s, 30m, "
+                             "12h, 5d, 2w or unlimited (default 14d)")
     parser.add_argument("--listen", action="store_true",
                         help="With 'button': print every button press (and run --on "
                              "commands) until Ctrl-C. Reconnects if the watch drops.")
-    parser.add_argument("--on", nargs=2, action="append", metavar=("SLOT", "CMD"),
+    parser.add_argument("--run", nargs=2, action="append", metavar=("SLOT", "CMD"),
                         help="With 'button --listen': run shell command CMD when SLOT "
-                             "is pressed, e.g. --on mid-long 'playerctl play-pause'. "
+                             "is pressed, e.g. --run mid-long 'playerctl play-pause'. "
                              "Repeatable.")
 
     # Debug-report options
@@ -2493,6 +2648,27 @@ async def main():
         return
 
     # Battery history is read from the local log: no connection needed.
+    if args.action == "log":
+        # Offline: the event log lives on this computer.
+        if args.log_on or args.log_off:
+            set_event_log_enabled(bool(args.log_on))
+        if args.keep:
+            try:
+                set_event_log_keep_seconds(parse_duration(args.keep))
+            except ValueError as e:
+                print(e)
+                return
+        on = event_log_enabled()
+        print(f"Event log is {'ON' if on else 'OFF'}, keeping "
+              f"{format_duration(event_log_keep_seconds())} ({_event_log_path()})")
+        if not on:
+            print("Turn it on with: python libreshock.py log --log-on")
+        text = read_event_log()
+        if text:
+            print()
+            print(text, end="")
+        return
+
     if args.action == "battery" and args.history:
         history = load_battery_history(args.address)
         if not history:
@@ -2604,7 +2780,7 @@ async def main():
             else:
                 await device.set_sleep_tracking(requested)
         elif args.action == "button" and args.listen:
-            await _listen_buttons_cli(device, args.on or [])
+            await _listen_buttons_cli(device, args.run or [])
         elif args.action == "button" and (args.list or not (args.slot or args.act)):
             bindings = await device.read_buttons()
             if not bindings:

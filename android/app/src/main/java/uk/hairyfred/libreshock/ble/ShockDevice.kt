@@ -198,7 +198,7 @@ class ShockDevice(private val context: Context) {
         buttonEventsWanted = wanted
         if (_connectionState.value is ConnectionState.Connected) {
             val ok = gattMutex.withLock { setNotify(CHAR_LIVE_EVENTS, wanted) }
-            Log.i(TAG, "Button presses: listening=$wanted (subscribe ok=$ok)")
+            EventLog.log("Button presses: listening=$wanted (subscribe ok=$ok)")
         } else {
             Log.i(TAG, "Button presses: listening=$wanted from next connect")
         }
@@ -208,6 +208,10 @@ class ShockDevice(private val context: Context) {
      *  whichever screen or service saved them. The app uses it to keep its
      *  local [AlarmBackup] current. */
     var onAlarmsSaved: ((String, List<AlarmConfig>) -> Unit)? = null
+
+    /** Called when a save started writing to the watch but never completed,
+     *  which leaves the watch with a half-written table that doesn't ring. */
+    var onAlarmSaveFailed: (() -> Unit)? = null
 
     /** MAC of the connected watch, or null. */
     val connectedAddress: String? get() = gatt?.device?.address
@@ -242,6 +246,7 @@ class ShockDevice(private val context: Context) {
             gatt = device.connectGatt(context, false, gattCallback)
         }
         if (!ok) {
+            EventLog.log("Connect failed")
             _connectionState.value = ConnectionState.Disconnected
             return false
         }
@@ -275,6 +280,7 @@ class ShockDevice(private val context: Context) {
         // watch runs alarms off it; after a flat battery it can be days out.
         if (notifyOk) syncClock()
         if (notifyOk) _connectionState.value = ConnectionState.Connected
+        EventLog.log(if (notifyOk) "Connected" else "Connected but notification setup failed")
         return notifyOk
     }
 
@@ -304,12 +310,9 @@ class ShockDevice(private val context: Context) {
      *  and tell it when the next daylight saving change is ([encodeDstInfo]). */
     suspend fun syncClock(): Boolean = gattMutex.withLock {
         val ok = writeChar(CHAR_TIME, encodeDeviceTime())
-        if (!ok) Log.w(TAG, "Couldn't set the watch clock")
-        else DebugLog.d(TAG, "Watch clock set")
-        encodeDstInfo()?.let { dst ->
-            if (writeChar(CHAR_BUTTON_CONFIG, dst)) DebugLog.d(TAG, "Watch DST info set")
-            else Log.w(TAG, "Couldn't send DST info")
-        }
+        val dstOk = encodeDstInfo()?.let { writeChar(CHAR_BUTTON_CONFIG, it) }
+        EventLog.log("Clock sync: clock=${if (ok) "ok" else "FAILED"}" +
+            (dstOk?.let { ", DST=${if (it) "ok" else "FAILED"}" } ?: ""))
         ok
     }
 
@@ -535,6 +538,12 @@ class ShockDevice(private val context: Context) {
             }
         }
         sb.appendLine()
+        sb.appendLine("## LibreShock event log (kept: " +
+            (EventLog.KEEP_OPTIONS.firstOrNull { it.first == EventLog.keepHours }?.second ?: "${EventLog.keepHours} h") + ")")
+        val events = EventLog.read().lines().filter { it.isNotBlank() }
+        if (events.isEmpty()) sb.appendLine("  (empty: turn on Settings → Enable debug logging to record events)")
+        events.forEach { sb.appendLine("  $it") }
+        sb.appendLine()
         sb.appendLine("# end of report")
         return sb.toString()
     }
@@ -674,15 +683,23 @@ class ShockDevice(private val context: Context) {
         profile: ByteArray = "Single 1".toByteArray(Charsets.UTF_8),
     ): Boolean = gattMutex.withLock {
         val packet = buildAlarmPacket(alarms, profile)
+        var started = false
         for (attempt in 1..ALARM_SAVE_ATTEMPTS) {
-            if (gatt == null) return@withLock false
+            if (gatt == null) break
+            started = true
             if (writeAlarmPacket(packet, profile)) {
-                DebugLog.d(TAG, "Alarm save attempt $attempt: OK, ${packet.size} bytes")
+                EventLog.log("Alarm save attempt $attempt: OK, ${alarms.size} alarms, ${packet.size} bytes")
                 gatt?.device?.address?.let { mac -> onAlarmsSaved?.invoke(mac, alarms) }
                 return@withLock true
             }
-            Log.w(TAG, "Alarm save attempt $attempt/$ALARM_SAVE_ATTEMPTS failed")
+            EventLog.log("Alarm save attempt $attempt/$ALARM_SAVE_ATTEMPTS FAILED" +
+                if (gatt == null) " (connection lost)" else "")
             delay(1_000)
+        }
+        // Nothing written if the watch was never connected: its old table is intact.
+        if (started) {
+            EventLog.log("Alarm save FAILED after retries: watch may not ring until re-sent")
+            onAlarmSaveFailed?.invoke()
         }
         false
     }
@@ -758,14 +775,15 @@ class ShockDevice(private val context: Context) {
                             timeout = ALARM_QUERY_CHUNK_GAP_MS
                         }
                         alarmReplyFrame(buffer.toByteArray())?.let {
-                            DebugLog.d(TAG, "Alarm query attempt $attempt: OK, ${it.size}-byte reply")
+                            EventLog.log("Alarm read attempt $attempt: OK, ${it.size} bytes")
                             return@withLock it
                         }
-                        Log.w(TAG, "Alarm query attempt $attempt: " +
-                            if (buffer.size() == 0) "no reply" else "incomplete/corrupt reply (${buffer.size()} bytes): " +
-                                buffer.toByteArray().joinToString("") { "%02x".format(it) })
+                        EventLog.log("Alarm read attempt $attempt: " +
+                            if (buffer.size() == 0) "no reply" else "incomplete reply (${buffer.size()} bytes)")
+                        if (buffer.size() > 0) Log.w(TAG, "Partial reply: " +
+                            buffer.toByteArray().joinToString("") { "%02x".format(it) })
                     } else {
-                        Log.w(TAG, "Alarm query attempt $attempt: query write failed")
+                        EventLog.log("Alarm read attempt $attempt: query write failed")
                     }
                 } finally {
                     setNotify(CHAR_CTRL, false)
@@ -777,11 +795,11 @@ class ShockDevice(private val context: Context) {
     }
 
     suspend fun stopAlarm(): Boolean = gattMutex.withLock {
-        writeChar(CHAR_CTRL, CtrlCommand.STOP_ALARM)
+        writeChar(CHAR_CTRL, CtrlCommand.STOP_ALARM).also { EventLog.log("Stop alarm sent: ok=$it") }
     }
 
     suspend fun snoozeAlarm(): Boolean = gattMutex.withLock {
-        writeChar(CHAR_CTRL, CtrlCommand.SNOOZE_ALARM)
+        writeChar(CHAR_CTRL, CtrlCommand.SNOOZE_ALARM).also { EventLog.log("Snooze alarm sent: ok=$it") }
     }
 
     // ---- Internals ----
@@ -891,7 +909,8 @@ class ShockDevice(private val context: Context) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> g.discoverServices()
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    DebugLog.d(TAG, "Disconnected (status=$status, intentional=$intentionalDisconnect)")
+                    EventLog.log(if (intentionalDisconnect) "Disconnected (user)"
+                        else "Connection lost (status=$status)")
                     val wasIntentional = intentionalDisconnect
                     intentionalDisconnect = false
                     connectCont?.resume(false); connectCont = null
@@ -967,11 +986,19 @@ class ShockDevice(private val context: Context) {
             CHAR_BUTTON_CONFIG -> buttonNotifs.trySend(value)
             CHAR_LIVE_EVENTS -> {
                 if (value.size == 2 && value[0].toInt() == 0x05) {
-                    Log.i(TAG, "Button press event %02x%02x".format(value[0], value[1]))
+                    EventLog.log("Button press event %02x%02x".format(value[0], value[1]))
                 }
                 parseButtonPress(value)?.let { _buttonPresses.tryEmit(it) }
             }
-            CHAR_NOTIFY -> parseNotifyEvent(value)?.let { _alarmEvents.tryEmit(it) }
+            CHAR_NOTIFY -> parseNotifyEvent(value)?.let {
+                when {
+                    it.opcode == NotifyOpcode.ALARM_FIRING -> EventLog.log("Watch: alarm #${it.alarmId} firing")
+                    it.opcode == NotifyOpcode.SNOOZE_OK -> EventLog.log("Watch: alarm #${it.alarmId} snoozed")
+                    it.alarmId != 0 -> EventLog.log("Watch: alarm #${it.alarmId} stopped")
+                    // alarmId 0 = generic "write OK" after any write; too noisy to log
+                }
+                _alarmEvents.tryEmit(it)
+            }
             CHAR_BATTERY -> value.firstOrNull()?.let {
                 _batteryUpdates.tryEmit(it.toInt() and 0xFF)
             }

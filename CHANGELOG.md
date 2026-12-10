@@ -3,6 +3,31 @@
 User-facing changes in each release. The release workflow copies the
 section for a tag (e.g. `## v0.2.3`) to the top of its GitHub Release.
 
+## v0.2.7.2 (2026-12-10)
+
+### Fixed
+- **No more silent failed alarm saves.** If saving alarms gets cut off
+  (for example the watch drops out of range mid-save), the watch is left
+  with a half-written alarm list and doesn't ring, which is what happened
+  on the morning of Dec 10. The app now shows an "Alarms didn't save"
+  notification straight away; tap it with the watch nearby and choose
+  Re-send. The CLI prints a warning with the fix (`alarm --restore`).
+
+- **Python CLI crashed on every command** in v0.2.7 and v0.2.7.1 (two
+  options were both called `--on`). Fixed. The button command's option is
+  now `button --listen --run SLOT CMD` (was `--on`).
+
+### Added
+- **Optional event log for tracking down problems.** Off by default. Turn
+  on Settings → Enable debug logging and LibreShock keeps a log of
+  connects and disconnects, clock sync, every alarm save and read (and
+  whether it worked), alarms going off, stop/snooze, button presses and
+  reconnects. Choose how long it's kept: 6 hours, 1 day, 3, 7 or 14 days
+  (default), or unlimited. It's included in Settings → Export debug log,
+  so problems like a missed alarm can be traced afterwards. CLI:
+  `log --log-on`, `log --keep 36h` (any amount, e.g. 90s, 5d, 2w or
+  unlimited), then `log` to view it; also included in `debug`.
+
 ## v0.2.7.1 (2026-12-09)
 
 ### Added

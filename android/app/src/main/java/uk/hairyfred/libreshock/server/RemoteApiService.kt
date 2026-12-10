@@ -115,8 +115,8 @@ class RemoteApiService : Service() {
         if (prefs.getBoolean(ApiAuth.PREF_ENABLED, false)) startKtorServer()
         if (prefs.getBoolean(ApiAuth.PREF_BG_ALARMS, false)) startAlarmListener()
         startReconnector()
-        Log.i(TAG, "started — api=${prefs.getBoolean(ApiAuth.PREF_ENABLED, false)} " +
-            "bg_alarms=${prefs.getBoolean(ApiAuth.PREF_BG_ALARMS, false)}")
+        uk.hairyfred.libreshock.ble.EventLog.log("Background service started (api=${prefs.getBoolean(ApiAuth.PREF_ENABLED, false)}, " +
+            "background=${prefs.getBoolean(ApiAuth.PREF_BG_ALARMS, false)})")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -137,7 +137,7 @@ class RemoteApiService : Service() {
         alarmJob = null
         serviceScope.cancel()
         running = false
-        Log.i(TAG, "stopped")
+        uk.hairyfred.libreshock.ble.EventLog.log("Background service stopped")
     }
 
     private fun startKtorServer() {
@@ -172,8 +172,10 @@ class RemoteApiService : Service() {
                         if (prefs.getBoolean("user_disconnected", false)) break
                         val mac = prefs.getString("last_mac", null) ?: break
                         if (bt?.isEnabled == true) {
-                            Log.i(TAG, "Reconnecting to the watch in the background")
-                            if (try { device.connectByAddress(mac) } catch (_: Exception) { false }) break
+                            val ok = try { device.connectByAddress(mac) } catch (_: Exception) { false }
+                            uk.hairyfred.libreshock.ble.EventLog.log(
+                                "Background reconnect: ${if (ok) "ok" else "failed, next try in ${(wait * 2).coerceAtMost(300_000L) / 1000} s"}")
+                            if (ok) break
                         }
                         wait = (wait * 2).coerceAtMost(300_000L)
                     }

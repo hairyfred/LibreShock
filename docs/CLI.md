@@ -34,11 +34,12 @@ keeps alarms on time (for example after the watch battery has run flat).
 | `info` | Show device info (name, model, serial, firmware, clock, timezone) |
 | `sleep` | Enable/disable automatic sleep tracking (`--on` / `--off`) |
 | `handraise` | Configure hand-raise detection (`--on`/`--off`, `--hand`, `--wrist`, `--stim`) |
-| `button` | Show what each of the 6 hardware-button slots does (`--list`), rebind one (`--slot`, `--act`), or run commands on presses (`--listen --on SLOT CMD`) |
+| `button` | Show what each of the 6 hardware-button slots does (`--list`), rebind one (`--slot`, `--act`), or run commands on presses (`--listen --run SLOT CMD`) |
 | `timer` | Show the watch's stored Timer (`--list`), or configure it with a recurring stim interval (`--duration`, `--every`, `--stim`, `-i`) |
 | `stopwatch` | Show the watch's stored Stopwatch (`--list`), or configure it with a recurring stim interval (`--every`, `--stim`, `-i`) |
 | `status` | Show the raw vibe / beep / zap / LED config currently stored on the device |
-| `debug` | Print a debug report (GATT services, characteristic values, battery, device info) for issue reports. Use `--censor` to redact MAC / name suffix / serial. |
+| `log` | Show LibreShock's event log; `--log-on` / `--log-off` to keep it (off by default) |
+| `debug` | Print a debug report (GATT services, characteristic values, battery, device info, the watch's event log and LibreShock's own event log) for issue reports. Use `--censor` to redact MAC / name suffix / serial. |
 | `help` | Print full help with all options |
 
 Run `python libreshock.py help` for a full option list at any time.
@@ -231,8 +232,8 @@ slot until Ctrl-C, reconnecting if the watch drops:
 # Middle long press = play/pause, lower long = next track (Linux, playerctl)
 python libreshock.py button --slot mid-long --act disabled
 python libreshock.py button --slot lower-long --act disabled
-python libreshock.py button --listen --on mid-long "playerctl play-pause" \
-    --on lower-long "playerctl next"
+python libreshock.py button --listen --run mid-long "playerctl play-pause" \
+    --run lower-long "playerctl next"
 ```
 
 Bind the slots you use to `disabled` first so the watch doesn't also
@@ -249,7 +250,7 @@ Flags:
 - `-i, --intensity N` — 0-100 (vibrate / beep / zap only)
 - `--list` — show what every slot does now (read from the watch)
 - `--listen` — print each press until Ctrl-C
-- `--on SLOT CMD` — with `--listen`, run CMD when SLOT is pressed (repeatable)
+- `--run SLOT CMD` — with `--listen`, run CMD when SLOT is pressed (repeatable)
 
 ## Hand-raise detection
 
@@ -388,6 +389,21 @@ Device Information service strings. `--censor` redacts the BLE MAC,
 the trailing characters of the BLE name, and the serial-number string
 so you can share the file publicly. Omit `--censor` if you're attaching
 it to a private channel.
+
+### Event log
+
+Off by default. When on, every CLI run appends to
+`~/.config/libreshock/events.log`: connects, clock sync, each alarm save
+and read attempt with its result, stop/snooze, and button presses (with
+`button --listen`). It keeps the last 14 days by default and is included
+at the end of the `debug` report.
+
+```
+python libreshock.py log --log-on    # start keeping the log
+python libreshock.py log             # show it (and whether it's on)
+python libreshock.py log --keep 36h  # keep any amount: 90s, 30m, 36h, 5d, 2w or unlimited
+python libreshock.py log --log-off   # stop
+```
 
 ## Remote API server
 

@@ -237,6 +237,15 @@ LibreShock's alarm list. Both implementations therefore retry a failed
 save from the start (`ALARM_SAVE_ATTEMPTS = 3`) and keep a local backup of
 the last saved list so the app can offer to re-send it (see below).
 
+**A cut-off save also stops alarms ringing.** Dec 10 2026: the watch's
+0x82 event log showed three save attempts before bed, each logging
+enter-write and the start of the data but no exit-write. The next
+morning's alarms didn't ring and reads got no reply; one re-send fixed
+both. So when a save that started fails after all retries, Android posts
+an "Alarms didn't save" notification (`AlarmSaveWarning`, via
+`ShockDevice.onAlarmSaveFailed`, cleared on the next good save) and the
+CLI prints a warning pointing at `alarm --restore`.
+
 **No table-size limit found:** saves and reads worked for every size tried,
 up to 25 alarms / 1793 bytes (16 alarms at 1016-1200 bytes, 17 alarms at
 1017 and 1065 bytes, 21 alarms at 1509 bytes).
@@ -499,7 +508,7 @@ an 11-byte `02 ...` status record every ~3 s, so the Android app only
 subscribes while some button has a phone action. `parse_button_press` /
 `parseButtonPress`. Uses: Android "phone actions" (media keys / volume,
 `ui/PhoneActions.kt`, handled in `LibreShockApp` so it works from the
-background service) and CLI `button --listen --on SLOT CMD`.
+background service) and CLI `button --listen --run SLOT CMD`.
 
 ### Service 156e5000 - Action Control
 | Char | Properties | Notes |
@@ -800,6 +809,7 @@ app/src/test/java/.../ble/AlarmProtocolTest.kt   # Byte-exact tests vs captures
   - **QR code** — opens the in-app camera (`zxing-android-embedded`); only stops if the scan matches the bundled `ALARM_QR_CONTENT`. The bundled QR PNG ships in both `res/drawable/libreshock_qr.png` and `docs/images/libreshock-qr.png` for printing. The alarm-edit guarantor row has a "View / print QR code" dialog with print/share + raw-GitHub-link download.
   - **Puzzle** — opens `AlarmPuzzleScreen`, which randomly picks between a 3×4 memory-grid puzzle (5 lit tiles, 5s show with progress bar countdown) and an arithmetic equation puzzle (`+/-` under 100, `×` under 10, `/` whole-number). Wrong answer rolls a fresh puzzle (toggleable in Settings to keep the same one). Snooze always available; back-button trapped so the user can't escape without solving or snoozing.
 - **Confetti on alarm dismiss** (Konfetti, ISC license, off by default): a short popper-style burst on successful stop — origin (button vs center) varies by which path stopped the alarm. Not fired on snooze.
+- **Event log** (`ble/EventLog.kt`, `files/events.log`; kept 6h / 1d / 3d / 7d / 14d (default, 300 KB cap) / unlimited via a Settings dropdown shown under the toggle, pref `event_log_keep_hours`, 0 = unlimited; CLI `log --keep` takes any duration, `event_log_keep_seconds` in settings.json; **off by default**, written only while Settings → Enable debug logging is on, CLI `log --log-on` / `settings.json`): connects, lost connections, clock sync, alarm save/read attempts, alarms firing/stopped/snoozed, button presses, phone actions, reconnects, BT on/off, background service start/stop. Added Dec 10 2026 because logcat had rotated before a failed overnight save could be investigated. Appended to the debug report. Python parity: `log_event` / `read_event_log` (`~/.config/libreshock/events.log`)
 - **Export debug log** button in Settings: generates a text report (full GATT tree with hex + ASCII characteristic values, battery, device-info strings) into the app cache and fires `Intent.ACTION_SEND` via FileProvider so the user can share it to email / Drive / GitHub. "Censor sensitive info" checkbox (default on) redacts MAC, BLE name suffix, and serial. Equivalent to `python libreshock.py debug --censor` — both paths produce the same report so users with unsupported Pavlok models can submit one file for protocol extension.
 
 **Build/install:**

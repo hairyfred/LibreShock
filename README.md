@@ -74,7 +74,8 @@ minutes. Times the watch wasn't worn (e.g. charging) are skipped.
 | Keeps the watch's clock right, incl. summer/winter time changes | ✓ | ✓ |
 | Battery level | ✓ | ✓ |
 | Device info: model, serial, firmware, clock, timezone | ✓ | ✓ |
-| Debug report for bug reports (includes the watch's event log) | ✓ | ✓ |
+| Debug report for bug reports (includes the watch's event log, plus LibreShock's optional 14-day event log) | ✓ | ✓ |
+| Warns you if alarms didn't save (so the watch won't silently skip them) | ✓ | ✓ |
 | Battery history (last 14 days) | ✓ graph | ✓ `--history` |
 | Live battery (red below 10%) + next alarm on the main screen | ✓ | – |
 

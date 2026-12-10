@@ -53,6 +53,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarDuration
@@ -422,6 +425,7 @@ fun AppRoot() {
         // Give the BLE stack a moment to settle after a state change.
         delay(800)
         val ok = try { device.connectByAddress(lastMac) } catch (_: Exception) { false }
+        uk.hairyfred.libreshock.ble.EventLog.log("Reconnect ($reason): ${if (ok) "ok" else "failed"}")
         snackbarHostState.showSnackbar(
             if (ok) "Reconnected to $lastName" else "Could not reconnect — tap Scan",
             duration = SnackbarDuration.Short,
@@ -438,6 +442,7 @@ fun AppRoot() {
                 val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                 when (state) {
                     BluetoothAdapter.STATE_OFF -> {
+                        uk.hairyfred.libreshock.ble.EventLog.log("Phone Bluetooth turned off")
                         btOffSnackbarJob?.cancel()
                         btOffSnackbarJob = rootScope.launch {
                             val result = snackbarHostState.showSnackbar(
@@ -451,6 +456,7 @@ fun AppRoot() {
                         }
                     }
                     BluetoothAdapter.STATE_ON -> {
+                        uk.hairyfred.libreshock.ble.EventLog.log("Phone Bluetooth turned on")
                         btOffSnackbarJob?.cancel()
                         btOffSnackbarJob = null
                         rootScope.launch { tryReconnect("BT enabled") }
@@ -1608,7 +1614,7 @@ private fun SettingsScreen(
 
         SettingRow(
             label = "Enable debug logging",
-            description = "Write verbose BLE read/write traces to logcat. View via `adb logcat -s ShockDevice`. Off by default.",
+            description = "Keep a 14-day log of connects, alarm saves and reads, alarms going off and button presses, included in Export debug log. Also writes verbose BLE traces to logcat (`adb logcat -s ShockDevice`). Off by default.",
             checked = debugLogging,
             onCheckedChange = {
                 debugLogging = it
@@ -1616,6 +1622,38 @@ private fun SettingsScreen(
                 uk.hairyfred.libreshock.ble.DebugLog.enabled = it
             },
         )
+        if (debugLogging) {
+            var keepHours by remember { mutableStateOf(uk.hairyfred.libreshock.ble.EventLog.keepHours) }
+            var keepMenu by remember { mutableStateOf(false) }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Keep event log for", style = MaterialTheme.typography.titleMedium)
+                        Text("Older events are deleted. Unlimited never deletes.",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Box {
+                        OutlinedButton(onClick = { keepMenu = true }) {
+                            Text((uk.hairyfred.libreshock.ble.EventLog.KEEP_OPTIONS
+                                .firstOrNull { it.first == keepHours }?.second ?: "14 days") + "  ▾")
+                        }
+                        DropdownMenu(expanded = keepMenu, onDismissRequest = { keepMenu = false }) {
+                            uk.hairyfred.libreshock.ble.EventLog.KEEP_OPTIONS.forEach { (hours, label) ->
+                                DropdownMenuItem(text = { Text(label) }, onClick = {
+                                    keepHours = hours
+                                    keepMenu = false
+                                    uk.hairyfred.libreshock.ble.EventLog.keepHours = hours
+                                    prefs.edit { putInt(uk.hairyfred.libreshock.ble.EventLog.PREF_KEEP_HOURS, hours) }
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp)) {
