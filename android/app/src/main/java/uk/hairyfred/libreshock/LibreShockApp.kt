@@ -65,6 +65,10 @@ class LibreShockApp : Application() {
                 uk.hairyfred.libreshock.ui.AlarmSaveWarning.clear(this)
             }
             d.onAlarmSaveFailed = { uk.hairyfred.libreshock.ui.AlarmSaveWarning.show(this) }
+            d.onSaveActive = { active ->
+                if (active) uk.hairyfred.libreshock.ui.AlarmSaveService.saveStarted(this)
+                else uk.hairyfred.libreshock.ui.AlarmSaveService.saveFinished(this)
+            }
         }
     }
 }

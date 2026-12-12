@@ -3,6 +3,58 @@
 User-facing changes in each release. The release workflow copies the
 section for a tag (e.g. `## v0.2.3`) to the top of its GitHub Release.
 
+## v0.2.8 (2026-12-12)
+
+This release fixes alarms being only half-sent to the watch. When that
+happens the watch stops answering the app and **doesn't ring** the next
+morning, so it's worth updating.
+
+### Fixed
+- **Alarm saves getting cut off halfway.** Four separate causes, all fixed:
+  - **Data sent too fast.** The app sent the alarm list (about 65 small
+    pieces) with no pause between pieces. Roughly 1 in 10 saves had a
+    piece refused, and with the app in the background a save could break
+    completely. The app now paces the pieces like the CLI does, re-sends a
+    single refused piece instead of starting the whole save again, and
+    gives the watch longer to confirm the save.
+  - **Leaving the Alarms screen** (back, switching apps) within a few
+    seconds of a change cancelled the save partway. A save now always
+    finishes once it has started.
+  - **Swiping LibreShock away** during a save killed it partway. A short
+    "Saving alarms to watch…" notification now keeps the app running until
+    the save is done.
+  - **Button phone actions** (play/pause, Tasker, etc.) keep a live feed
+    from the watch open. It's now paused for the few seconds a save takes.
+- The CLI also re-sends a single refused piece instead of restarting the
+  whole save.
+
+### How this was tested
+Every test was checked against the watch itself, by reading the alarm list
+back from it, not just by trusting the app.
+
+- **Finding the causes:** the app's event log (Settings → Enable debug
+  logging) showed saves failing on the first attempt and the app being
+  swiped away seconds after a save started. Each cause was then
+  reproduced on purpose on a real watch: leaving the screen 0.3 seconds
+  after a change, sending the app to the background mid-save, and
+  swiping it away mid-save. Each one left the watch stuck before the fix.
+- **After the fixes**, on the released version:
+  - 10 saves in a row with the app open: all saved on the first try.
+  - 4 saves with the app sent to the background straight away: all saved
+    on the first try.
+  - 2 saves with the app swiped away from recent apps mid-save: the app
+    stayed alive and both saved on the first try.
+  - 4 saves from the Python CLI: all saved, and the alarm list read back
+    unchanged.
+  - Button phone actions still work after saves (a long press still
+    triggered a Tasker task).
+- A test alarm was set, rang on time, and was stopped from the phone,
+  confirming the watch rings normally once a save completes.
+
+If a save does still fail, the "Alarms didn't save" notification (added in
+v0.2.7.2) tells you straight away, and the event log records exactly which
+step failed, so please send a debug log if you see it.
+
 ## v0.2.7.2 (2026-12-10)
 
 ### Fixed

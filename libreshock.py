@@ -1742,6 +1742,23 @@ class ShockDevice:
               "    python libreshock.py alarm --restore")
         return False
 
+    async def _write_retrying(self, char: str, data: bytes, what: str) -> None:
+        """Write with response, retrying one failed write (an occasional GATT
+        error, ~1 in 10 saves in Dec 2026) up to twice before giving up on the
+        whole save. The watch didn't store a refused write, so re-sending it
+        is safe. Mirrors ShockDevice.writeCharRetrying on Android."""
+        for attempt in range(1, 4):
+            try:
+                await self.client.write_gatt_char(char, data, response=True)
+                if attempt > 1:
+                    log_event(f"Alarm save: {what} OK on retry {attempt}")
+                return
+            except Exception as e:
+                if not self.client.is_connected or attempt == 3:
+                    raise
+                log_event(f"Alarm save: {what} failed ({type(e).__name__}: {e}), retrying")
+                await asyncio.sleep(0.15)
+
     async def _write_alarm_packet(self, packet: bytes, profile: bytes) -> Optional[bytes]:
         """One complete save sequence. Returns the watch's last DATA
         notification (the save result) or None if it sent none."""
@@ -1754,17 +1771,17 @@ class ShockDevice:
         await asyncio.sleep(0.2)
         try:
             # Enter write mode
-            await self.client.write_gatt_char(CHAR_CTRL, bytes([0x01, 0x00]) + profile, response=True)
+            await self._write_retrying(CHAR_CTRL, bytes([0x01, 0x00]) + profile, "enter-write")
             await asyncio.sleep(0.2)
             # Send packet in 20-byte chunks
             for i in range(0, len(packet), 20):
-                await self.client.write_gatt_char(CHAR_DATA, packet[i:i + 20], response=True)
+                await self._write_retrying(CHAR_DATA, packet[i:i + 20], f"data write at byte {i}")
                 await asyncio.sleep(0.05)
             # Finalize with empty write
-            await self.client.write_gatt_char(CHAR_DATA, b'', response=True)
+            await self._write_retrying(CHAR_DATA, b'', "finalize write")
             await asyncio.sleep(0.2)
             # Exit write mode
-            await self.client.write_gatt_char(CHAR_CTRL, bytes([0x00, 0x00]) + profile, response=True)
+            await self._write_retrying(CHAR_CTRL, bytes([0x00, 0x00]) + profile, "exit-write")
             await asyncio.sleep(0.3)
         finally:
             if self.client.is_connected:

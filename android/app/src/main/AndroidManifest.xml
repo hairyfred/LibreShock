@@ -83,6 +83,12 @@
              connection survives backgrounding. foregroundServiceType=
              "connectedDevice" matches the actual use (Bluetooth peer);
              Android 14+ enforces matching the runtime permission. -->
+        <!-- Runs only while an alarm save is in progress, so swiping the
+             app away can't cut the save off (see AlarmSaveService). -->
+        <service
+            android:name=".ui.AlarmSaveService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
         <service
             android:name=".server.RemoteApiService"
             android:exported="false"

@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -212,6 +214,11 @@ class ShockDevice(private val context: Context) {
     /** Called when a save started writing to the watch but never completed,
      *  which leaves the watch with a half-written table that doesn't ring. */
     var onAlarmSaveFailed: (() -> Unit)? = null
+
+    /** true when an alarm save starts, false when it ends (either way). The
+     *  app keeps itself alive with a short foreground service in between, so
+     *  swiping it away can't cut the save off (AlarmSaveService). */
+    var onSaveActive: ((Boolean) -> Unit)? = null
 
     /** MAC of the connected watch, or null. */
     val connectedAddress: String? get() = gatt?.device?.address
@@ -681,50 +688,120 @@ class ShockDevice(private val context: Context) {
     suspend fun setAlarms(
         alarms: List<AlarmConfig>,
         profile: ByteArray = "Single 1".toByteArray(Charsets.UTF_8),
-    ): Boolean = gattMutex.withLock {
+    ): Boolean = withContext(NonCancellable) {
+        // NonCancellable: saves are usually started from a screen's coroutine
+        // scope. Leaving that screen (back, app switch) cancelled the save
+        // mid-write with nothing logged, leaving a half-written table that
+        // doesn't ring (reproduced Dec 12 2026). Once started, a save must
+        // finish; the caller still sees its cancellation afterwards.
+        onSaveActive?.invoke(true)
+        try {
+            gattMutex.withLock { saveLocked(alarms, profile) }
+        } finally {
+            onSaveActive?.invoke(false)
+        }
+    }
+
+    private suspend fun saveLocked(alarms: List<AlarmConfig>, profile: ByteArray): Boolean {
         val packet = buildAlarmPacket(alarms, profile)
-        var started = false
-        for (attempt in 1..ALARM_SAVE_ATTEMPTS) {
-            if (gatt == null) break
-            started = true
-            if (writeAlarmPacket(packet, profile)) {
-                EventLog.log("Alarm save attempt $attempt: OK, ${alarms.size} alarms, ${packet.size} bytes")
-                gatt?.device?.address?.let { mac -> onAlarmsSaved?.invoke(mac, alarms) }
-                return@withLock true
+        // Pause the live events stream (button presses + a status record
+        // every ~3 s) during the save. With it running, saves sometimes
+        // failed with a GATT error and the watch dropped the link mid-write,
+        // leaving a half-written table (Dec 2026: 1 of 6 test saves with it
+        // on, 0 of 6 with it off; failures began when it was switched on).
+        val pauseLive = buttonEventsWanted && gatt != null
+        if (pauseLive) setNotify(CHAR_LIVE_EVENTS, false)
+        try {
+            var started = false
+            for (attempt in 1..ALARM_SAVE_ATTEMPTS) {
+                if (gatt == null) break
+                started = true
+                if (writeAlarmPacket(packet, profile)) {
+                    EventLog.log("Alarm save attempt $attempt: OK, ${alarms.size} alarms, ${packet.size} bytes")
+                    gatt?.device?.address?.let { mac -> onAlarmsSaved?.invoke(mac, alarms) }
+                    return true
+                }
+                EventLog.log("Alarm save attempt $attempt/$ALARM_SAVE_ATTEMPTS FAILED: " +
+                    (if (gatt == null) "connection lost" else (lastSaveFailure ?: "unknown")))
+                delay(1_000)
             }
-            EventLog.log("Alarm save attempt $attempt/$ALARM_SAVE_ATTEMPTS FAILED" +
-                if (gatt == null) " (connection lost)" else "")
-            delay(1_000)
+            // Nothing written if the watch was never connected: its old table is intact.
+            if (started) {
+                EventLog.log("Alarm save FAILED after retries: watch may not ring until re-sent")
+                onAlarmSaveFailed?.invoke()
+            }
+            return false
+        } finally {
+            if (pauseLive && gatt != null && buttonEventsWanted) setNotify(CHAR_LIVE_EVENTS, true)
         }
-        // Nothing written if the watch was never connected: its old table is intact.
-        if (started) {
-            EventLog.log("Alarm save FAILED after retries: watch may not ring until re-sent")
-            onAlarmSaveFailed?.invoke()
-        }
-        false
     }
 
     /** One complete save sequence. Caller must hold gattMutex. */
     private suspend fun writeAlarmPacket(packet: ByteArray, profile: ByteArray): Boolean {
+        val failure = writeAlarmPacketReason(packet, profile)
+        if (failure != null) lastSaveFailure = failure
+        return failure == null
+    }
+
+    /** GATT status of the most recent characteristic write callback. */
+    @Volatile private var lastWriteStatus: Int = BluetoothGatt.GATT_SUCCESS
+
+    /** A write that failed while still connected (an occasional GATT error,
+     *  seen ~1 in 10 saves in Dec 2026) is retried on its own before the
+     *  whole save is abandoned: the watch didn't store a refused write, so
+     *  re-sending it is safe, and restarting the save means another 5 s
+     *  window in which the watch is mid-write. */
+    private suspend fun writeCharRetrying(uuid: UUID, data: ByteArray, what: String): String? {
+        for (attempt in 1..3) {
+            lastWriteStatus = BluetoothGatt.GATT_SUCCESS
+            if (writeChar(uuid, data)) {
+                if (attempt > 1) EventLog.log("Alarm save: $what OK on retry $attempt")
+                return null
+            }
+            if (gatt == null) return "$what failed (connection lost)"
+            EventLog.log("Alarm save: $what failed (status $lastWriteStatus), retrying")
+            delay(150)
+        }
+        return "$what failed 3 times (status $lastWriteStatus)"
+    }
+
+    /** Why the last failed save attempt failed, for the event log. */
+    private var lastSaveFailure: String? = null
+
+    /** One complete save sequence; null on success, else what went wrong.
+     *  Caller must hold gattMutex. */
+    private suspend fun writeAlarmPacketReason(packet: ByteArray, profile: ByteArray): String? {
         drain(dataNotifs)
-        if (!writeChar(CHAR_CTRL, CtrlCommand.enterWriteMode(profile))) return false
-        for (chunk in packet.chunkedBytes(MTU_PAYLOAD)) {
-            if (!writeChar(CHAR_DATA, chunk)) return false
+        // Paced like libreshock.py (0.2 s / 0.05 s / 0.2 s), which never
+        // failed in testing. Back-to-back writes got "refused" by the phone's
+        // BLE stack ~1 in 10 saves, and with the app in the background (slower
+        // connection) left the watch with a broken save (Dec 12 2026).
+        writeCharRetrying(CHAR_CTRL, CtrlCommand.enterWriteMode(profile), "enter-write")?.let { return it }
+        delay(200)
+        val chunks = packet.chunkedBytes(MTU_PAYLOAD)
+        chunks.forEachIndexed { i, chunk ->
+            writeCharRetrying(CHAR_DATA, chunk, "data write ${i + 1}/${chunks.size}")?.let { return it }
+            delay(50)
         }
         // Empty finalize write
-        if (!writeChar(CHAR_DATA, ByteArray(0))) return false
-        if (!writeChar(CHAR_CTRL, CtrlCommand.exitWriteMode(profile))) return false
+        writeCharRetrying(CHAR_DATA, ByteArray(0), "finalize write")?.let { return it }
+        delay(200)
+        writeCharRetrying(CHAR_CTRL, CtrlCommand.exitWriteMode(profile), "exit-write")?.let { return it }
 
-        // Wait for device's success notification (00000000 or 04000000)
-        val response = withTimeoutOrNull(2000) {
-            var last: ByteArray? = null
-            while (true) {
-                val next = withTimeoutOrNull(500) { dataNotifs.receive() } ?: break
-                last = next
+        // Wait for the watch's success notification (00000000 or 04000000):
+        // up to 3 s for the first one (it was taking > 500 ms with the app in
+        // the background), then keep the last of any that follow.
+        val start = System.currentTimeMillis()
+        val response = withTimeoutOrNull(4000) {
+            var last: ByteArray? = withTimeoutOrNull(3000) { dataNotifs.receive() }
+            while (last != null) {
+                last = withTimeoutOrNull(500) { dataNotifs.receive() } ?: break
             }
             last
         }
-        return response?.let { it.contentEquals(SUCCESS_RESP_A) || it.contentEquals(SUCCESS_RESP_B) } == true
+        if (response == null) return "no reply after exit-write (${System.currentTimeMillis() - start} ms)"
+        if (response.contentEquals(SUCCESS_RESP_A) || response.contentEquals(SUCCESS_RESP_B)) return null
+        return "watch replied ${response.joinToString("") { "%02x".format(it) }}"
     }
 
     /** Read the alarms currently stored on the device.
@@ -935,6 +1012,7 @@ class ShockDevice(private val context: Context) {
 
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicWrite(g: BluetoothGatt, char: BluetoothGattCharacteristic, status: Int) {
+            lastWriteStatus = status
             writeCont?.resume(status == BluetoothGatt.GATT_SUCCESS); writeCont = null
         }
 

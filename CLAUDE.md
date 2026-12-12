@@ -246,6 +246,30 @@ an "Alarms didn't save" notification (`AlarmSaveWarning`, via
 `ShockDevice.onAlarmSaveFailed`, cleared on the next good save) and the
 CLI prints a warning pointing at `alarm --restore`.
 
+**Three app-side ways saves got cut off (Dec 12 2026, all fixed):**
+1. Saves ran in a screen's `rememberCoroutineScope`; leaving the screen
+   cancelled them mid-write with nothing logged. `setAlarms` now runs in
+   `withContext(NonCancellable)`. Reproduced (toggle + back 0.3 s later →
+   watch stuck) and verified fixed on hardware.
+2. Swiping the app from Recents (`REMOVE TASK` in exit-info) killed the
+   process mid-save. `AlarmSaveService`, a foreground service driven by
+   `ShockDevice.onSaveActive`, keeps the process alive for the save.
+3. **No pacing.** Android wrote enter-write, 65 data chunks and exit-write
+   back to back; libreshock.py sleeps 0.2 s / 0.05 s / 0.2 s. Android saw a
+   chunk "refused" (writeChar false, status 0) ~1 in 10 saves, and with
+   the app backgrounded (slower connection) the success reply took > 500 ms
+   and saves broke, leaving the watch stuck. Now paced like Python, a
+   refused single write is retried on its own (`writeCharRetrying` /
+   `_write_retrying`), and the success reply may take up to 3 s. Each
+   failed attempt's reason is logged ("data write 8/65 failed", "no reply
+   after exit-write"). Verified Dec 12 2026 on the final build: 10
+   foreground, 4 backgrounded, 2 swiped-away saves, all first attempt
+   (plus 20/20 first attempt on the build before pacing); 4/4 via CLI.
+4. The char 2002 live-events subscription (button phone actions) is
+   paused during saves too (`saveLocked`). A PC save with it on dropped the
+   link once (GATT error 14), but error 14 also happened once with it off,
+   so it wasn't the main cause.
+
 **No table-size limit found:** saves and reads worked for every size tried,
 up to 25 alarms / 1793 bytes (16 alarms at 1016-1200 bytes, 17 alarms at
 1017 and 1065 bytes, 21 alarms at 1509 bytes).
