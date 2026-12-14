@@ -479,7 +479,12 @@ fun AppRoot() {
             val granted = ContextCompat.checkSelfPermission(
                 context, android.Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) notifPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            // Only ask on its own once Bluetooth is sorted; otherwise the
+            // Bluetooth request (which includes notifications) asks for it.
+            val btGranted = ShockDevice.Permissions.required().all {
+                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+            }
+            if (!granted && btGranted) notifPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
         AlarmNotifier.ensureChannel(context)
         // If any background feature was on when the app last ran, restart
@@ -1105,9 +1110,16 @@ fun ConnectionFlow(
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        permissionsGranted = results.values.all { it }
-        status = if (permissionsGranted) "Permissions granted" else "Permissions denied — cannot scan"
+    ) { _ ->
+        // Re-check the real state instead of trusting the result map: if the
+        // request was cancelled (e.g. another permission dialog was already
+        // showing) the map is empty, and "all granted" of an empty map is
+        // true, so the app claimed "Permissions granted" with Bluetooth
+        // denied and never showed the Bluetooth prompt (Dec 14 2026).
+        permissionsGranted = ShockDevice.Permissions.required().all {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+        status = if (permissionsGranted) "Permissions granted" else "Bluetooth permission needed to find the watch — tap Scan"
     }
 
     LaunchedEffect(Unit) {
@@ -1116,7 +1128,12 @@ fun ConnectionFlow(
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
         }
         if (!permissionsGranted) {
-            permLauncher.launch(required)
+            // One request for everything: Android shows one permission dialog
+            // at a time and cancels a second request made meanwhile, which is
+            // how the separate notification request used to swallow this one.
+            val withNotifications = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                required + android.Manifest.permission.POST_NOTIFICATIONS else required
+            permLauncher.launch(withNotifications)
             return@LaunchedEffect
         }
 

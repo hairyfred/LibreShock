@@ -239,6 +239,13 @@ class ShockDevice(private val context: Context) {
                 close(IllegalStateException("BLE scan failed: $errorCode"))
             }
         }
+        // A watch already connected to this phone (e.g. the vendor app is
+        // holding it in the background) stops advertising, so a scan can't
+        // see it. Android lets apps share that link, so list those too.
+        @Suppress("DEPRECATION")
+        bluetoothManager.getConnectedDevices(BluetoothProfile.GATT)
+            .filter { isDeviceName(it.name) }
+            .forEach { trySend(ScanResult(it, null, 0, android.os.SystemClock.elapsedRealtimeNanos())) }
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         scanner.startScan(null, settings, cb)
         awaitClose { scanner.stopScan(cb) }
@@ -716,7 +723,17 @@ class ShockDevice(private val context: Context) {
             for (attempt in 1..ALARM_SAVE_ATTEMPTS) {
                 if (gatt == null) break
                 started = true
-                if (writeAlarmPacket(packet, profile)) {
+                var ok = writeAlarmPacket(packet, profile)
+                // Everything was written but the "saved" reply didn't come:
+                // check what the watch actually holds before retrying.
+                if (!ok && gatt != null && lastSaveFailure?.startsWith("no reply") == true) {
+                    val back = queryAlarmsRawLocked(profile)
+                    if (back != null && alarmListsMatch(parseAlarms(back), alarms)) {
+                        EventLog.log("Alarm save attempt $attempt: no reply, but the watch has the new list (read back)")
+                        ok = true
+                    }
+                }
+                if (ok) {
                     EventLog.log("Alarm save attempt $attempt: OK, ${alarms.size} alarms, ${packet.size} bytes")
                     gatt?.device?.address?.let { mac -> onAlarmsSaved?.invoke(mac, alarms) }
                     return true
@@ -738,7 +755,20 @@ class ShockDevice(private val context: Context) {
 
     /** One complete save sequence. Caller must hold gattMutex. */
     private suspend fun writeAlarmPacket(packet: ByteArray, profile: ByteArray): Boolean {
-        val failure = writeAlarmPacketReason(packet, profile)
+        // Subscribe to the save result right before each save and drop it
+        // after, like libreshock.py and the vendor app's per-query CTRL
+        // subscription. Subscribed once at connect, the watch's "saved"
+        // replies stopped arriving later in a connection (after an alarm
+        // fired, or hours in), so good saves were retried and reported failed.
+        if (!setNotify(CHAR_DATA, true)) {
+            lastSaveFailure = "couldn't subscribe to save results"
+            return false
+        }
+        val failure = try {
+            writeAlarmPacketReason(packet, profile)
+        } finally {
+            if (gatt != null) setNotify(CHAR_DATA, false)
+        }
         if (failure != null) lastSaveFailure = failure
         return failure == null
     }
@@ -834,10 +864,14 @@ class ShockDevice(private val context: Context) {
      *  is retried because the watch sometimes ignores it outright. The reply
      *  is read until the frame's own length field says it's complete instead
      *  of guessing from a gap between notifications. */
-    private suspend fun queryAlarmsRaw(profile: ByteArray): ByteArray? = gattMutex.withLock {
+    private suspend fun queryAlarmsRaw(profile: ByteArray): ByteArray? =
+        gattMutex.withLock { queryAlarmsRawLocked(profile) }
+
+    /** [queryAlarmsRaw] for callers already holding gattMutex. */
+    private suspend fun queryAlarmsRawLocked(profile: ByteArray): ByteArray? {
         val query = CtrlCommand.queryAlarms(profile)
         for (attempt in 1..ALARM_QUERY_ATTEMPTS) {
-            if (gatt == null) return@withLock null
+            if (gatt == null) return null
             drain(ctrlNotifs)
             if (!setNotify(CHAR_CTRL, true)) {
                 Log.w(TAG, "Alarm query attempt $attempt: CTRL subscribe failed")
@@ -853,7 +887,7 @@ class ShockDevice(private val context: Context) {
                         }
                         alarmReplyFrame(buffer.toByteArray())?.let {
                             EventLog.log("Alarm read attempt $attempt: OK, ${it.size} bytes")
-                            return@withLock it
+                            return it
                         }
                         EventLog.log("Alarm read attempt $attempt: " +
                             if (buffer.size() == 0) "no reply" else "incomplete reply (${buffer.size()} bytes)")
@@ -868,7 +902,7 @@ class ShockDevice(private val context: Context) {
             }
             delay(500)
         }
-        null
+        return null
     }
 
     suspend fun stopAlarm(): Boolean = gattMutex.withLock {
@@ -885,7 +919,10 @@ class ShockDevice(private val context: Context) {
     // replies, and queryAlarmsRaw subscribes to it per-query like the vendor
     // app does. Caller must hold gattMutex.
     private suspend fun setupNotifications(): Boolean {
-        for (uuid in listOf(CHAR_DATA, CHAR_NOTIFY, CHAR_BATTERY, CHAR_EVENTS)) {
+        // CHAR_DATA (save results) is subscribed per save instead, like the
+        // CLI: a connect-time subscription went deaf later in long
+        // connections (Dec 14 2026), so every save looked failed.
+        for (uuid in listOf(CHAR_NOTIFY, CHAR_BATTERY, CHAR_EVENTS)) {
             if (!setNotify(uuid, true)) return false
         }
         return true

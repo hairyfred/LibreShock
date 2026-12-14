@@ -265,6 +265,19 @@ CLI prints a warning pointing at `alarm --restore`.
    after exit-write"). Verified Dec 12 2026 on the final build: 10
    foreground, 4 backgrounded, 2 swiped-away saves, all first attempt
    (plus 20/20 first attempt on the build before pacing); 4/4 via CLI.
+5. **Shared link with the vendor app (Dec 14 2026, the real cause of
+   v0.2.8 "no reply after exit-write" on every save).** Two apps on one
+   phone share a single BLE link, and CCCDs belong to the link. The vendor
+   app (connected in the background) subscribes per operation and turns
+   CCCDs off afterwards, which silently cancelled LibreShock's connect-time
+   CHAR_DATA subscription. Saves landed but never got the `04000000`
+   reply, so they were retried 3 x 3 s and reported failed. Now CHAR_DATA
+   is subscribed per save (`writeAlarmPacket`, like libreshock.py), and a
+   missing reply is checked by reading the list back (`saveLocked` /
+   `set_alarms`). Also: a connected watch stops advertising, so `scan()`
+   lists `getConnectedDevices(GATT)` too; and the BT permission request
+   is combined with POST_NOTIFICATIONS (two concurrent requests cancelled
+   the BT one, and an empty result map read as "all granted").
 4. The char 2002 live-events subscription (button phone actions) is
    paused during saves too (`saveLocked`). A PC save with it on dropped the
    link once (GATT error 14), but error 14 also happened once with it off,

@@ -1716,6 +1716,18 @@ class ShockDevice:
             except Exception as e:  # BLE error or disconnect mid-save
                 last_error = f"{type(e).__name__}: {e}"
                 response = None
+            if response is None and self.client and self.client.is_connected:
+                # Everything was written but no "saved" reply came: check what
+                # the watch holds before retrying (mirrors Android's
+                # saveLocked read-back, added Dec 14 2026).
+                try:
+                    back = [d.config for d in parse_alarm_diagnostics(
+                        await self._query_alarms_raw(profile))]
+                    if alarm_lists_match(back, alarms):
+                        log_event(f"Alarm save attempt {attempt}: no reply, but the watch has the new list (read back)")
+                        response = ALARM_SAVE_OK[0]
+                except Exception:
+                    pass
             if response in ALARM_SAVE_OK:
                 log_event(f"Alarm save attempt {attempt}: OK, {len(alarms)} alarms, {len(packet)} bytes")
                 save_alarm_backup(self.address, alarms)

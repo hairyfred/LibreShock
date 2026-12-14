@@ -3,6 +3,33 @@
 User-facing changes in each release. The release workflow copies the
 section for a tag (e.g. `## v0.2.3`) to the top of its GitHub Release.
 
+## v0.2.8.1 (2026-12-14)
+
+### Fixed
+- **Saving alarms was slow and reported failure even when it worked**
+  (about 15 seconds, then "Alarms didn't save"). Cause: the vendor app,
+  when it's installed and connected in the background, shares the phone's
+  Bluetooth link to the watch and switches off the watch's "saved OK"
+  messages after its own use. LibreShock only switched them on once, when
+  it connected, so it stopped hearing them. It now switches them on for
+  every save, and if a confirmation still doesn't arrive it reads the
+  alarms back and accepts the save when the watch has them.
+- **Bluetooth permission prompt not shown on a fresh install.** The app
+  asked for Bluetooth and notifications at the same moment; Android only
+  shows one prompt at a time, so the Bluetooth one was dropped and the app
+  wrongly said "Permissions granted". It now asks for both in one go.
+- **Scan couldn't find the watch while the vendor app was connected to
+  it.** A connected watch stops advertising; Scan now also lists watches
+  already connected to the phone.
+
+### How this was tested
+On a real watch with the vendor app installed and connected in the
+background: 4 saves, including 2 straight after the vendor app had been
+opened and had used the watch, all saved on the first try in about a
+second, and the alarm list read back correctly. A fresh install showed
+the Bluetooth prompt first, then notifications, and Scan found the
+watch while the vendor app held it.
+
 ## v0.2.8 (2026-12-12)
 
 This release fixes alarms being only half-sent to the watch. When that
