@@ -718,23 +718,32 @@ class ShockDevice(private val context: Context) {
         // on, 0 of 6 with it off; failures began when it was switched on).
         val pauseLive = buttonEventsWanted && gatt != null
         if (pauseLive) setNotify(CHAR_LIVE_EVENTS, false)
+        // Ask for a short connection interval for the save: each 20-byte
+        // write waits for the watch's reply, so the interval sets the pace.
+        // Back to balanced (battery-friendly) afterwards.
+        val fast = runCatching {
+            gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) == true
+        }.getOrDefault(false)
+        if (fast) delay(300)  // let the connection update take effect
         try {
             var started = false
             for (attempt in 1..ALARM_SAVE_ATTEMPTS) {
                 if (gatt == null) break
                 started = true
+                val t0 = System.currentTimeMillis()
                 var ok = writeAlarmPacket(packet, profile)
                 // Everything was written but the "saved" reply didn't come:
                 // check what the watch actually holds before retrying.
                 if (!ok && gatt != null && lastSaveFailure?.startsWith("no reply") == true) {
                     val back = queryAlarmsRawLocked(profile)
-                    if (back != null && alarmListsMatch(parseAlarms(back), alarms)) {
+                    if (back != null && buildAlarmPacket(parseAlarms(back)).contentEquals(buildAlarmPacket(alarms))) {
                         EventLog.log("Alarm save attempt $attempt: no reply, but the watch has the new list (read back)")
                         ok = true
                     }
                 }
                 if (ok) {
-                    EventLog.log("Alarm save attempt $attempt: OK, ${alarms.size} alarms, ${packet.size} bytes")
+                    EventLog.log("Alarm save attempt $attempt: OK, ${alarms.size} alarms, ${packet.size} bytes, " +
+                        "%.1f s".format((System.currentTimeMillis() - t0) / 1000.0))
                     gatt?.device?.address?.let { mac -> onAlarmsSaved?.invoke(mac, alarms) }
                     return true
                 }
@@ -749,6 +758,9 @@ class ShockDevice(private val context: Context) {
             }
             return false
         } finally {
+            if (fast) runCatching {
+                gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+            }
             if (pauseLive && gatt != null && buttonEventsWanted) setNotify(CHAR_LIVE_EVENTS, true)
         }
     }
@@ -811,6 +823,9 @@ class ShockDevice(private val context: Context) {
         val chunks = packet.chunkedBytes(MTU_PAYLOAD)
         chunks.forEachIndexed { i, chunk ->
             writeCharRetrying(CHAR_DATA, chunk, "data write ${i + 1}/${chunks.size}")?.let { return it }
+            // Keep this pause. Dec 30 2026: without it, 10/10 foreground saves
+            // worked (5.5 s vs ~9 s), but the first backgrounded one broke and
+            // left the watch ignoring reads until the retry.
             delay(50)
         }
         // Empty finalize write

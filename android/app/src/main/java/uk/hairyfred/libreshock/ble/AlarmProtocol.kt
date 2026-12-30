@@ -555,6 +555,13 @@ private fun parseAlarmBlockWithDiagnostics(
         p = valEnd
     }
 
+    // The watch fires an alarm only while TM byte 3 bit 0x80 is set, and it
+    // clears that bit (leaving AO alone) when a one-shot alarm has rung.
+    // Reading "on" from AO alone showed rung one-shots as still on, and the
+    // next save re-armed them, so they rang again the following day
+    // (Dec 30 2026). On = both say so. Mirrors libreshock.py.
+    if (tmFlagByte and 0x80 == 0) enabled = false
+
     val config = AlarmConfig(
         hour = hour, minute = minute, name = name,
         weekdays = dayMask, snooze = snooze, enabled = enabled,

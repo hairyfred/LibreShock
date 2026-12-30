@@ -15,8 +15,8 @@ android {
         applicationId = "uk.hairyfred.libreshock"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
-        versionName = "0.2.8.1"
+        versionCode = 32
+        versionName = "0.2.8.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

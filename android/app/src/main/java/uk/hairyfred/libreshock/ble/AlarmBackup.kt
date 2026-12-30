@@ -35,8 +35,12 @@ class AlarmBackup(private val prefs: SharedPreferences) {
     }
 }
 
-/** True if both lists encode to the same packet. The armed bit the watch
- *  clears when a one-shot fires isn't part of [AlarmConfig], so a fired
- *  alarm doesn't count as a change. Mirrors libreshock.py's alarm_lists_match. */
+/** True if both lists encode to the same packet, ignoring the on/off state
+ *  of one-shot alarms: the watch switches a one-shot off itself once it has
+ *  rung, which isn't a change made by another app. Mirrors libreshock.py's
+ *  alarm_lists_match. */
 fun alarmListsMatch(a: List<AlarmConfig>, b: List<AlarmConfig>): Boolean =
-    buildAlarmPacket(a).contentEquals(buildAlarmPacket(b))
+    buildAlarmPacket(normalizeOneShots(a)).contentEquals(buildAlarmPacket(normalizeOneShots(b)))
+
+private fun normalizeOneShots(list: List<AlarmConfig>) =
+    list.map { if (it.weekdays == 0) it.copy(enabled = true) else it }

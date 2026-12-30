@@ -33,8 +33,17 @@ class AlarmBackupTest {
     }
 
     @Test
-    fun disablingAnAlarmIsAChange() {
-        val disabled = fired.mapIndexed { i, a -> if (i == 0) a.copy(enabled = false) else a }
-        assertFalse(alarmListsMatch(fired, disabled))
+    fun firedOneShotsReadAsOff() {
+        // The watch cleared their armed bits after ringing (Dec 30 2026 fix).
+        assertTrue(fired.none { it.enabled })
+    }
+
+    @Test
+    fun disablingARepeatingAlarmIsAChange() {
+        // One-shots switch themselves off after ringing, so only a repeating
+        // alarm switched off counts as a change made elsewhere.
+        val repeating = fired.map { it.copy(weekdays = 0x3E, enabled = true) }
+        val disabled = repeating.mapIndexed { i, a -> if (i == 0) a.copy(enabled = false) else a }
+        assertFalse(alarmListsMatch(repeating, disabled))
     }
 }

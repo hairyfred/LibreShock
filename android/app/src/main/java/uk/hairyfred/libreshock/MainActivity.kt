@@ -139,6 +139,7 @@ fun AppRoot() {
     var viewingNightSid by remember { mutableStateOf(0) }
     var viewingNightBody by remember { mutableStateOf<ByteArray?>(null) }
     var firingAlarmId by remember { mutableStateOf<Int?>(null) }
+    var postRingRefresh by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var batteryPercent by remember { mutableStateOf<Int?>(null) }
     var nextAlarmLabel by remember { mutableStateOf<String?>(null) }
     // Single source of truth for the alarm list. Refreshed on connect and
@@ -220,6 +221,13 @@ fun AppRoot() {
             stuckPromptShown = false
             when {
                 backup == null -> alarmBackup.save(mac, fresh)  // first read of this watch
+                // Same list, but one-shots the watch switched off after they
+                // rang: keep the backup in step, so a later Restore / Re-send
+                // doesn't switch them back on.
+                uk.hairyfred.libreshock.ble.alarmListsMatch(backup, fresh) &&
+                    !uk.hairyfred.libreshock.ble.buildAlarmPacket(backup)
+                        .contentEquals(uk.hairyfred.libreshock.ble.buildAlarmPacket(fresh)) ->
+                    alarmBackup.save(mac, fresh)
                 !uk.hairyfred.libreshock.ble.alarmListsMatch(backup, fresh) &&
                     changePromptHandledFor?.let {
                         uk.hairyfred.libreshock.ble.alarmListsMatch(it, fresh)
@@ -351,6 +359,15 @@ fun AppRoot() {
                     firingRequiresPuzzle = false
                     firingSnoozeAllowed = true
                     AlarmNotifier.cancel(context)
+                    // The watch switches a one-time alarm off once it's been
+                    // dealt with; re-read so the list doesn't keep showing it
+                    // on (a read while it was ringing still had it armed).
+                    // Debounced: the watch can repeat these notifications.
+                    postRingRefresh?.cancel()
+                    postRingRefresh = rootScope.launch {
+                        delay(2_000)
+                        refreshAlarms()
+                    }
                 }
             }
         }

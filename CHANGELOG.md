@@ -3,6 +3,37 @@
 User-facing changes in each release. The release workflow copies the
 section for a tag (e.g. `## v0.2.3`) to the top of its GitHub Release.
 
+## v0.2.8.2 (2026-12-30)
+
+### Fixed
+- **One-time alarms stayed switched on after ringing**, and the next time
+  you saved any alarm they were switched back on for real, so they rang
+  again. The watch switches a one-time alarm off after it rings, but
+  LibreShock was checking a different setting that the watch leaves alone.
+  It now reads the same setting the watch uses, so a rung one-time alarm
+  shows as off and stays off. A one-time alarm switching itself off is
+  also no longer reported as "Alarms changed on the watch".
+- **The alarm list now updates after you stop or snooze an alarm.** It
+  used to keep showing what it read while the alarm was ringing, so a
+  one-time alarm still looked switched on until you tapped Refresh.
+
+### Changed
+- **Saving alarms is about 20% faster** (24 alarms: about 7.6 s instead of
+  9.8 s). The phone now uses a faster Bluetooth connection while it saves,
+  then goes back to the battery-friendly setting. The watch only accepts
+  the whole alarm list at once, in small pieces, so a long list still
+  takes a few seconds (the vendor app is no faster).
+
+### How this was tested
+On a real watch: a one-time alarm was set for two minutes ahead, rang,
+and was stopped. LibreShock then showed it as off and didn't report a
+change. Saving the list again kept it off. The original 22 alarms were
+then restored exactly. Also covered by new unit tests (92 pass).
+Two more one-time alarms were rung and stopped from the app: each time
+the list switched the alarm off by itself within 3 seconds, with no
+"Alarms changed" message. The faster save was tested with 14 saves of a 24-alarm list (10 with the
+app open, 4 with it in the background): all saved on the first try.
+
 ## v0.2.8.1 (2026-12-14)
 
 ### Fixed

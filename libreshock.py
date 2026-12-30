@@ -379,6 +379,13 @@ def parse_alarm_diagnostics(data: bytes) -> List[AlarmDiagnostic]:
             )
             config.guarantor = guarantor_bits if guarantor_bits != 0 else Guarantor.NONE
 
+        # The watch fires only while TM byte 3 bit 0x80 is set, and clears it
+        # (leaving AO alone) once a one-shot alarm has rung. Reading "on" from
+        # AO alone showed rung one-shots as still on, and the next save
+        # re-armed them (Dec 30 2026). On = both say so. Mirrors Android.
+        if not tm_flag_byte & 0x80:
+            config.enabled = False
+
         # JL (Jumping-Jacks count) — only present when guarantor=JJ.
         jl_pos = block.find(b'JL')
         if jl_pos >= 0 and jl_pos + 5 <= len(block):
@@ -1723,7 +1730,7 @@ class ShockDevice:
                 try:
                     back = [d.config for d in parse_alarm_diagnostics(
                         await self._query_alarms_raw(profile))]
-                    if alarm_lists_match(back, alarms):
+                    if _build_alarm_packet(back) == _build_alarm_packet(alarms):
                         log_event(f"Alarm save attempt {attempt}: no reply, but the watch has the new list (read back)")
                         response = ALARM_SAVE_OK[0]
                 except Exception:
@@ -2048,11 +2055,22 @@ def save_alarm_backup(address: Optional[str], alarms: List[AlarmConfig]) -> None
         print(f"(couldn't save local alarm backup: {e})")
 
 
+def _normalize_one_shots(alarms: List[AlarmConfig]) -> List[AlarmConfig]:
+    out = []
+    for c in alarms:
+        c = copy.deepcopy(c)
+        if c.weekdays == 0:
+            c.enabled = True
+        out.append(c)
+    return out
+
+
 def alarm_lists_match(a: List[AlarmConfig], b: List[AlarmConfig]) -> bool:
-    """True if both lists encode to the same packet. Compares the settings
-    LibreShock writes; the armed bit the watch clears when a one-shot fires
-    isn't part of AlarmConfig, so a fired alarm doesn't count as a change."""
-    return _build_alarm_packet(a) == _build_alarm_packet(b)
+    """True if both lists encode to the same packet, ignoring the on/off
+    state of one-shot alarms: the watch switches a one-shot off itself once
+    it has rung, which isn't a change made by another app. Mirrors Android's
+    alarmListsMatch."""
+    return _build_alarm_packet(_normalize_one_shots(a)) == _build_alarm_packet(_normalize_one_shots(b))
 
 
 # ---- Battery history ----
@@ -2932,7 +2950,12 @@ async def main():
                 else:
                     print("No alarms set")
                 backup = load_alarm_backup(device.address)
-                if backup is not None and not alarm_lists_match(alarms, backup):
+                if (backup is not None and alarm_lists_match(alarms, backup)
+                        and _build_alarm_packet(alarms) != _build_alarm_packet(backup)):
+                    # Only one-shots the watch switched off after ringing:
+                    # keep the backup in step so --restore doesn't re-arm them.
+                    save_alarm_backup(device.address, alarms)
+                elif backup is not None and not alarm_lists_match(alarms, backup):
                     times = ", ".join(f"{c.hour:02d}:{c.minute:02d}" for c in backup) or "none"
                     print(f"\nNote: these differ from the {len(backup)} alarm(s) LibreShock last "
                           f"saved to this watch ({times}). Another app may have replaced them.\n"

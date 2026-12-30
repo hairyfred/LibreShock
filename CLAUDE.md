@@ -283,6 +283,15 @@ CLI prints a warning pointing at `alarm --restore`.
    link once (GATT error 14), but error 14 also happened once with it off,
    so it wasn't the main cause.
 
+**Save speed (Dec 30 2026).** The watch keeps ATT MTU 23, so data goes in
+20-byte writes (a 64-byte write made it drop the link); the vendor app
+also writes 20-byte pieces at ~100 ms each and also rewrites the whole
+table on every change. Android requests `CONNECTION_PRIORITY_HIGH` for
+the save (BALANCED after): 24 alarms 9.8 s → 7.6 s, 14/14 first attempt
+incl. 4 backgrounded. The 50 ms inter-chunk pause must stay: without it
+10/10 foreground saves worked (5.5 s) but the first backgrounded one broke
+and left the watch ignoring reads until the retry.
+
 **No table-size limit found:** saves and reads worked for every size tried,
 up to 25 alarms / 1793 bytes (16 alarms at 1016-1200 bytes, 17 alarms at
 1017 and 1065 bytes, 21 alarms at 1509 bytes).
@@ -338,8 +347,16 @@ from) each watch: `~/.config/libreshock/alarms-<mac>.json` for the CLI,
 SharedPreferences `alarm_backup_<mac>` on Android (`AlarmBackup.kt`,
 updated from `ShockDevice.onAlarmsSaved` after every successful save).
 Lists are compared by encoded packet (`alarm_lists_match` /
-`alarmListsMatch`); the armed bit the watch clears when a one-shot fires
-isn't in `AlarmConfig`, so fired alarms don't count as a change.
+`alarmListsMatch`). A rung one-shot reads as **off**: `enabled` = AO != 0
+**and** TM byte 3 bit `0x80`, because the watch clears only the armed bit
+(reading AO alone showed rung one-shots as on, and the next save re-armed
+them; fixed Dec 30 2026, verified on hardware). The comparison ignores the
+on/off state of one-shots (`weekdays == 0`), so one firing isn't "a
+change", and the backup is quietly updated. The save read-back check
+still compares packets exactly. Android re-reads the list 2 s after a
+stop/snooze confirmation (a read while ringing still shows it armed); the
+watch never stops ringing by itself (re-fires every stimulus interval),
+so every ring ends in one of those.
 - Read differs from backup → Android: "Alarms changed on the watch —
   Restore N / Keep watch's"; CLI `--list` prints a note.
 - Read gets no reply while connected → Android: "Watch isn't answering —
@@ -355,6 +372,20 @@ saves: `31 41 48 <len:u16>` headers followed by per-alarm records
 `00 80 <count> <index> <block>` holding each alarm's HA content. It does
 **not** hold a full copy of each table, so it can show which alarms
 existed but can't reliably rebuild an overwritten list.
+
+**It proves commands reached and ran on the watch** (decoded Dec 30
+2026). Records are `<type> <n> <u16> <n bytes>`, newest last:
+- `0c <n> <u16> <handle> <data>`: a phone write. Handle `0x10` vibrate,
+  `0x13` beep, `0x16` zap, `0x1d` clock, `0x90` button char/DST, `0x4a`
+  events query. E.g. `0c 06 .. 10 83 01 32 16 16` = vibrate x3 at 50%.
+- `1a 04 .. <count> <intensity> 01 16`: **vibration executed** (count
+  matches the low bits of byte 0: `8a` logged 2, `87` 7, `83` 3).
+- `1b 03 .. <count> <intensity> 16`: **beep executed**.
+- `04 04 .. 70 <a> <a+1> <xx>` after a zap write: **zap executed**. `a`
+  scales with intensity: `9c` (156) at 100%, `0f` (15) at 10%
+  (Dec 30 2026), so it's likely a measured charge level. `xx` varies,
+  unknown.
+So "did my command work?" can be answered from the debug report alone.
 
 ### Alarm-fire / Stop / Snooze notifications (on char 5003)
 - `[0x54, 0x00, alarm_id, 0x00]` - Watch reports alarm `alarm_id` is firing
